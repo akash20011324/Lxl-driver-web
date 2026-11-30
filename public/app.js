@@ -5617,6 +5617,7 @@ async function viewFactoring(main) {
   document.body.classList.add('rc-bg'); // full-page money background + glass (removed on view switch)
   ensureRcBgLayer();
   const factoring = await api('/api/admin/factoring').catch(() => []);
+  const otrApiStatus = await api('/api/admin/otr-api/status').catch(() => null);
   const FX_META = {
     queued: { label: 'Queued', pill: 'gold' },
     submitted: { label: 'Pending at OTR', pill: 'gold' },
@@ -5662,12 +5663,34 @@ async function viewFactoring(main) {
       '<button type="button" class="btn btn-sm fx-packet-btn" data-fx-packet="' + f.loadId + '" data-fx-ref="' + esc(f.reference) + '">Download paperwork packet</button>' +
       '</div>';
   }).join('');
+  // OTR API card + Broker Check (owner, 2026-11-30): the API status
+  // sits on top; Broker Check is its own option under Create Invoice.
+  // Create Invoice itself stays the embedded OTR web app, unchanged.
+  const fxApiCard = '<div class="card fx-card"><h2>OTR API</h2>' +
+    (!otrApiStatus || !otrApiStatus.configured
+      ? '<p class="small muted">The OTR API is not configured on the server yet.</p>'
+      : otrApiStatus.connected
+        ? '<p><span class="pill green">Connected</span> ' + (otrApiStatus.stage ? '<span class="pill gold">Stage — test system</span>' : '<span class="pill blue">Production</span>') + '</p>' +
+          '<p class="small muted">Signed in to OTR’s API directly — the sign-in refreshes itself.' + (otrApiStatus.stage ? ' The stage sandbox is a test system with no live loads in it, so broker checks can come back with no decision until OTR issues production access.' : '') + '</p>'
+        : '<p><span class="pill red">Not connecting</span></p>' +
+          '<p class="small muted">' + esc(otrApiStatus.error || 'OTR API unreachable') + '</p>') +
+    '</div>';
+  const fxBrokerCard = '<div class="card fx-card"><h2>Broker Check</h2>' +
+    '<p class="small muted">Check a broker BEFORE you book — will OTR factor them? Enter the broker’s MC number (or DOT, with “DOT” in front of the number).</p>' +
+    '<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">' +
+    '<input type="text" id="fxBrokerInput" inputmode="numeric" autocomplete="off" placeholder="Broker MC or DOT number" style="flex:1;min-width:220px">' +
+    '<button type="button" class="btn" id="fxBrokerBtn">Check broker</button>' +
+    '</div>' +
+    '<div id="fxBrokerResult" class="mt"></div>' +
+    '</div>';
   main.innerHTML = '<div class="rc-page"><div class="rc-head"><h1>OTR Factoring</h1></div>' +
     '<p class="small muted">Synced with OTR Solutions — whatever OTR shows, shows here.</p>' +
+    fxApiCard +
     '<div class="card fx-card"><div class="fx-create">' +
     '<button type="button" class="btn btn-gold fx-create-btn" id="fxCreateBtn">Create Invoice</button>' +
     '<p class="small muted fx-create-note">Opens OTR’s app right here on this page — sign in once with your OTR login, then Invoices → Add Invoice. Every invoice you submit appears in the list below automatically.</p>' +
     '</div></div>' +
+    fxBrokerCard +
     (pkList.length ? '<div class="card fx-card"><h2>Paperwork packets — for new invoices</h2>' +
     '<p class="small muted">OTR’s window can only take files from your computer. Download a load’s packet — only the rate con and the delivery BOL in one PDF, nothing else — then pick that one file in Add Paperwork.</p>' +
     '<div class="fx-rows">' + pkRows + '</div></div>' : '') +
@@ -5710,6 +5733,35 @@ async function viewFactoring(main) {
   main.querySelectorAll('[data-fx-packet]').forEach(b => b.addEventListener('click', () => {
     downloadFileAction('/api/admin/factoring/' + b.dataset.fxPacket + '/packet', b.dataset.fxRef + '-paperwork.pdf');
   }));
+  const fxBrokerBtn = main.querySelector('#fxBrokerBtn');
+  if (fxBrokerBtn) fxBrokerBtn.addEventListener('click', async () => {
+    const box = main.querySelector('#fxBrokerResult');
+    const raw = (main.querySelector('#fxBrokerInput').value || '').trim();
+    const isDot = /^dot\b/i.test(raw);
+    const num = raw.replace(/\D/g, '');
+    if (!num) { box.innerHTML = '<p class="small" style="color:#f87171">Enter a broker MC or DOT number first.</p>'; return; }
+    box.innerHTML = '<p class="small muted">Checking with OTR…</p>';
+    fxBrokerBtn.disabled = true;
+    try {
+      const r = await api('/api/admin/otr-api/broker-check?' + (isDot ? 'dot=' : 'mc=') + encodeURIComponent(num));
+      const stageNote = r.stage ? ' <span class="small muted">(stage test system)</span>' : '';
+      if (r.decision === 'approved') {
+        box.innerHTML = '<p><span class="pill green">Factorable — Approved</span>' + stageNote + '</p>' + (r.message ? '<p class="small muted">' + esc(r.message) + '</p>' : '');
+      } else if (r.decision === 'not_approved') {
+        box.innerHTML = '<p><span class="pill red">Not Approved — do not submit</span>' + stageNote + '</p>' + (r.message ? '<p class="small muted">' + esc(r.message) + '</p>' : '');
+      } else if (r.decision === 'call_office') {
+        box.innerHTML = '<p><span class="pill gold">Call Office — extra review needed</span>' + stageNote + '</p>' + (r.message ? '<p class="small muted">' + esc(r.message) + '</p>' : '');
+      } else if (r.decision === 'no_decision') {
+        box.innerHTML = '<p><span class="pill">No decision from OTR</span>' + stageNote + '</p>' +
+          '<p class="small muted">' + esc(r.message || '') + (r.stage ? ' The stage sandbox holds no broker decisions — this check goes fully live with production access.' : '') + '</p>';
+      } else {
+        box.innerHTML = '<p><span class="pill">OTR answered</span>' + stageNote + '</p>' + (r.message ? '<p class="small muted">' + esc(r.message) + '</p>' : '');
+      }
+    } catch (e) {
+      box.innerHTML = '<p class="small" style="color:#f87171">' + esc(e.message || 'Broker check failed') + '</p>';
+    }
+    fxBrokerBtn.disabled = false;
+  });
 }
 
 function detailBox(label, value, goldBorder) {

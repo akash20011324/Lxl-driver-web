@@ -5549,6 +5549,125 @@ app.post('/api/factoring-sync', otrSyncGuard, (req, res) => {
   res.json({ ok: true, results });
 });
 
+// --- OTR Carrier API (owner, 2026-11-30) ---------------------------------
+// Direct API integration with OTR (CarrierTmsV3), alongside the board
+// sync above. Credentials live ONLY in env vars — never in code:
+//   OTR_API_BASE      e.g. https://servicesstg.otrsolutions.com/CarrierTmsV3
+//   OTR_API_USERNAME  OTR-issued API username
+//   OTR_API_PASSWORD  OTR-issued API password
+//   OTR_API_KEY       Ocp-Apim-Subscription-Key value
+// When any is unset the endpoints answer 503 and the portal card says
+// the API is not configured. Stage access was granted 2026-11-30; the
+// stage sandbox holds no live LXL data, so until OTR issues production
+// access the board sync above remains the source of the factored list.
+// Create Invoice deliberately stays the embedded OTR web app (owner,
+// 2026-11-30) — the API adds Broker Check + status around it.
+const OTR_API = {
+  base: (process.env.OTR_API_BASE || '').replace(/\/+$/, ''),
+  username: process.env.OTR_API_USERNAME || '',
+  password: process.env.OTR_API_PASSWORD || '',
+  key: process.env.OTR_API_KEY || '',
+};
+let otrApiToken = null; // { accessToken, refreshToken, expiresAt }
+function otrApiConfigured() {
+  return !!(OTR_API.base && OTR_API.username && OTR_API.password && OTR_API.key);
+}
+function otrApiStage() {
+  return /stg|stage/i.test(OTR_API.base);
+}
+async function otrApiGetToken(force) {
+  if (!otrApiConfigured())
+    throw Object.assign(new Error('OTR API is not configured on the server'), { status: 503 });
+  if (!force && otrApiToken && otrApiToken.expiresAt > Date.now() + 60000) return otrApiToken.accessToken;
+  const body = new URLSearchParams({ username: OTR_API.username, password: OTR_API.password });
+  const r = await fetch(OTR_API.base + '/auth/token', {
+    method: 'POST',
+    headers: {
+      'Ocp-Apim-Subscription-Key': OTR_API.key,
+      'Content-Type': 'application/x-www-form-urlencoded',
+      Accept: 'application/json',
+    },
+    body,
+    signal: AbortSignal.timeout(15000),
+  });
+  const data = await r.json().catch(() => null);
+  if (!r.ok || !data || !data.access_token) {
+    throw Object.assign(new Error((data && data.message) || 'OTR API sign-in failed (' + r.status + ')'), { status: 502 });
+  }
+  otrApiToken = {
+    accessToken: data.access_token,
+    refreshToken: data.refresh_token || null,
+    expiresAt: Date.now() + (Number(data.expires_in) || 3600) * 1000,
+  };
+  return otrApiToken.accessToken;
+}
+async function otrApiCall(path) {
+  const doCall = (t) =>
+    fetch(OTR_API.base + path, {
+      headers: { Authorization: 'Bearer ' + t, 'Ocp-Apim-Subscription-Key': OTR_API.key, Accept: 'application/json' },
+      signal: AbortSignal.timeout(15000),
+    });
+  let r = await doCall(await otrApiGetToken(false));
+  if (r.status === 401) r = await doCall(await otrApiGetToken(true));
+  return r;
+}
+
+// Connection state for the portal's OTR API card. A good answer here
+// proves the whole chain: env credentials -> token -> authed call.
+admin.get('/otr-api/status', async (_req, res) => {
+  if (!otrApiConfigured()) return res.json({ ok: true, configured: false });
+  try {
+    await otrApiGetToken(false);
+    const r = await otrApiCall('/invoices?poNumber=__status_probe__');
+    if (!r.ok && r.status !== 404) throw new Error('OTR API answered ' + r.status);
+    res.json({
+      ok: true,
+      configured: true,
+      connected: true,
+      stage: otrApiStage(),
+      tokenExpiresAt: otrApiToken ? otrApiToken.expiresAt : null,
+      checkedAt: Date.now(),
+    });
+  } catch (e) {
+    res.json({ ok: true, configured: true, connected: false, stage: otrApiStage(), error: e.message || 'OTR API unreachable' });
+  }
+});
+
+// Broker Check (owner, 2026-11-30): will OTR factor this broker?
+// OTR answers 200 with a message carrying its decision (Approved /
+// Call Office / Not Approved). The stage sandbox answers 204 — no
+// broker decisions exist there — which the portal shows as such.
+admin.get('/otr-api/broker-check', async (req, res) => {
+  if (!otrApiConfigured()) return res.status(503).json({ ok: false, error: 'OTR API is not configured on the server' });
+  const mc = String(req.query.mc || '').replace(/\D/g, '');
+  const dot = String(req.query.dot || '').replace(/\D/g, '');
+  if (!mc && !dot) return res.status(400).json({ ok: false, error: 'Enter a broker MC or DOT number' });
+  if ((mc && (mc.length < 4 || mc.length > 10)) || (dot && (dot.length < 4 || dot.length > 10)))
+    return res.status(400).json({ ok: false, error: 'That does not look like an MC or DOT number' });
+  try {
+    const qs = mc ? 'brokerMc=' + encodeURIComponent(mc) : 'brokerDot=' + encodeURIComponent(dot);
+    const r = await otrApiCall('/broker-check?' + qs);
+    if (r.status === 204) {
+      return res.json({
+        ok: true,
+        decision: 'no_decision',
+        stage: otrApiStage(),
+        message: 'OTR returned no decision for this broker.',
+      });
+    }
+    const data = await r.json().catch(() => null);
+    const message = (data && data.message) || '';
+    if (!r.ok) return res.status(502).json({ ok: false, error: message || 'OTR broker check failed (' + r.status + ')' });
+    let decision = 'unknown';
+    if (/not approved/i.test(message)) decision = 'not_approved';
+    else if (/call office/i.test(message)) decision = 'call_office';
+    else if (/approved/i.test(message)) decision = 'approved';
+    res.json({ ok: true, decision, stage: otrApiStage(), message: message || 'OTR answered with no message.' });
+  } catch (e) {
+    res.status(e.status || 502).json({ ok: false, error: e.message || 'OTR broker check failed' });
+  }
+});
+
 // Save a rate confirmation, naming the file from the load. Shared by the
 // file-upload endpoint and the Outlook endpoint. Throws an Error with
 // .status (400/404) for bad input.
