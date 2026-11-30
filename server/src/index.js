@@ -5560,8 +5560,11 @@ app.post('/api/factoring-sync', otrSyncGuard, (req, res) => {
 // the API is not configured. Stage access was granted 2026-11-30; the
 // stage sandbox holds no live LXL data, so until OTR issues production
 // access the board sync above remains the source of the factored list.
-// Create Invoice deliberately stays the embedded OTR web app (owner,
-// 2026-11-30) — the API adds Broker Check + status around it.
+// Create Invoice opens the OTR web portal (portal.otrsolutions.com)
+// in a pop-up window (owner, 2026-11-30 — he rejected the embedded
+// OTR app; the portal sends X-Frame-Options: SAMEORIGIN, re-verified
+// live 2026-11-30, so it cannot be framed inside the page). The API
+// adds Broker Check + status around it.
 const OTR_API = {
   base: (process.env.OTR_API_BASE || '').replace(/\/+$/, ''),
   username: process.env.OTR_API_USERNAME || '',

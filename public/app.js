@@ -1473,12 +1473,6 @@ function liveViewBusy(view, main) {
     const picker = document.getElementById('outlookPicker');
     if (picker && picker.style.display !== 'none' && picker.innerHTML) return true;
   }
-  if (view === 'factoring') {
-    // The embedded OTR app overlay is open: hold the swap off so
-    // the admin's work inside OTR is never wiped by a refresh.
-    const ov = document.getElementById('fxOtrOverlay');
-    if (ov && !ov.hidden) return true;
-  }
   return false;
 }
 
@@ -5606,6 +5600,12 @@ async function renderDriverView(view) {
       visible at full size): the app measures the frame when it
       boots and locks into a ~24px-wide column if it boots inside
       the still-hidden overlay.
+      SUPERSEDED in part (owner, 2026-11-30): the embedded OTR app
+      in 1) is gone — Create Invoice now opens OTR's web portal
+      (portal.otrsolutions.com) in a pop-up window, because the
+      owner wants the portal web, not the app. The portal still
+      sends X-Frame-Options: SAMEORIGIN (re-verified live
+      2026-11-30), so a window is the only way it can open.
    2) Under it, the list of factored invoices synced from OTR —
       every load whose factoring status has moved past not_submitted,
       with OTR's status pill, OTR's reference and the date it went
@@ -5688,7 +5688,7 @@ async function viewFactoring(main) {
     fxApiCard +
     '<div class="card fx-card"><div class="fx-create">' +
     '<button type="button" class="btn btn-gold fx-create-btn" id="fxCreateBtn">Create Invoice</button>' +
-    '<p class="small muted fx-create-note">Opens OTR’s app right here on this page — sign in once with your OTR login, then Invoices → Add Invoice. Every invoice you submit appears in the list below automatically.</p>' +
+    '<p class="small muted fx-create-note">Opens OTR’s web portal (portal.otrsolutions.com) in its own window — sign in once with your OTR login and create the invoice there. Every invoice you submit appears in the list below automatically.</p>' +
     '</div></div>' +
     fxBrokerCard +
     (pkList.length ? '<div class="card fx-card"><h2>Paperwork packets — for new invoices</h2>' +
@@ -5697,38 +5697,15 @@ async function viewFactoring(main) {
     '<div class="card fx-card"><h2>Factored invoices — synced from OTR</h2>' +
     (fxList.length ? '<div class="fx-rows">' + fxRows + '</div>' : '<p class="empty">No invoices yet — every invoice you submit at OTR lands here automatically with OTR’s live status.</p>') +
     '</div>' +
-    '<div class="fx-otr-overlay" id="fxOtrOverlay" hidden>' +
-    '<div class="fx-otr-panel">' +
-    '<div class="fx-otr-head"><span class="fx-otr-title">OTR Solutions — Create Invoice</span>' +
-    '<span class="fx-otr-head-btns">' +
-    '<button type="button" class="btn btn-ghost btn-sm" id="fxOtrPopup">Open OTR app in a pop-up window</button>' +
-    '<button type="button" class="btn btn-ghost btn-sm" id="fxOtrClose">Close</button>' +
-    '</span></div>' +
-    '<div class="fx-otr-loading" id="fxOtrLoading" hidden>Loading OTR’s app…</div>' +
-    '<iframe class="fx-otr-frame" id="fxOtrFrame" data-src="https://app.otrsolutions.com" width="100%" height="100%" title="OTR Solutions app" allow="clipboard-write; camera; microphone" allowfullscreen></iframe>' +
-    '</div></div></div>';
-  const overlay = main.querySelector('#fxOtrOverlay');
-  const frame = main.querySelector('#fxOtrFrame');
-  const loading = main.querySelector('#fxOtrLoading');
-  // Lazy-load the OTR app: the iframe renders WITHOUT a src and gets
-  // it only on the first open, while the overlay is visible at full
-  // size — the app measures the frame at boot and locks into a broken
-  // ~24px-wide column if it boots inside the hidden overlay. The src
-  // is assigned exactly once; closing and reopening never reloads it,
-  // so the admin's session and in-progress invoice survive.
-  let fxOtrStarted = false;
-  frame.addEventListener('load', () => { if (fxOtrStarted) loading.hidden = true; });
+    '</div>';
+  // Create Invoice (owner, 2026-11-30): opens OTR's web PORTAL
+  // (portal.otrsolutions.com) in its own window — NOT the OTR app
+  // (app.otrsolutions.com) that used to be embedded here in an
+  // overlay. The portal sends X-Frame-Options: SAMEORIGIN
+  // (re-verified live 2026-11-30), so it can never render inside
+  // this page; a pop-up window is the only way it opens.
   main.querySelector('#fxCreateBtn').addEventListener('click', () => {
-    overlay.hidden = false;
-    if (!fxOtrStarted) {
-      fxOtrStarted = true;
-      loading.hidden = false;
-      frame.src = frame.dataset.src;
-    }
-  });
-  main.querySelector('#fxOtrClose').addEventListener('click', () => { overlay.hidden = true; });
-  main.querySelector('#fxOtrPopup').addEventListener('click', () => {
-    window.open('https://app.otrsolutions.com', 'otrPortal', 'width=1200,height=800,menubar=no,toolbar=no,location=yes,status=no,noopener');
+    window.open('https://portal.otrsolutions.com', 'otrPortal', 'width=1200,height=800,menubar=no,toolbar=no,location=yes,status=no,noopener');
   });
   main.querySelectorAll('[data-fx-packet]').forEach(b => b.addEventListener('click', () => {
     downloadFileAction('/api/admin/factoring/' + b.dataset.fxPacket + '/packet', b.dataset.fxRef + '-paperwork.pdf');
