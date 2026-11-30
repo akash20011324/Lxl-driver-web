@@ -1466,6 +1466,12 @@ function liveViewBusy(view, main) {
   if (view === 'payroll' && state.payrollStatementDraft && state.payrollStatementDraft.file) return true;
   if (view === 'cashflow' && cfOutlookPick) return true;
   if (view === 'loads' && state.editingLoadId) return true;
+  if (view === 'factoring') {
+    // The OTR portal window is open: hold the swap off so the
+    // admin's work inside OTR is never wiped by a refresh.
+    const ov = document.getElementById('fxOtrOverlay');
+    if (ov && !ov.hidden) return true;
+  }
   if (view === 'ratecons') {
     if (state.rcOutlook) return true;
     const imp = document.getElementById('rcImportAll');
@@ -5601,11 +5607,14 @@ async function renderDriverView(view) {
       boots and locks into a ~24px-wide column if it boots inside
       the still-hidden overlay.
       SUPERSEDED in part (owner, 2026-11-30): the embedded OTR app
-      in 1) is gone — Create Invoice now opens OTR's web portal
-      (portal.otrsolutions.com) in a pop-up window, because the
-      owner wants the portal web, not the app. The portal still
-      sends X-Frame-Options: SAMEORIGIN (re-verified live
-      2026-11-30), so a window is the only way it can open.
+      in 1) is gone. Create Invoice keeps the SAME small on-page
+      window, but the window now shows OTR's web portal
+      (portal.otrsolutions.com) — the owner wants the portal web,
+      not the app, and not a new browser tab. The portal sends
+      X-Frame-Options: SAMEORIGIN (re-verified live 2026-11-30),
+      so the frame loads the portal through this server's
+      /otr-proxy (see server: "OTR portal window proxy"), which
+      strips the framing lock; OTR's own login still applies.
    2) Under it, the list of factored invoices synced from OTR —
       every load whose factoring status has moved past not_submitted,
       with OTR's status pill, OTR's reference and the date it went
@@ -5676,9 +5685,12 @@ async function viewFactoring(main) {
           '<p class="small muted">' + esc(otrApiStatus.error || 'OTR API unreachable') + '</p>') +
     '</div>';
   const fxBrokerCard = '<div class="card fx-card"><h2>Broker Check</h2>' +
-    '<p class="small muted">Check a broker BEFORE you book — will OTR factor them? Enter the broker’s MC number (or DOT, with “DOT” in front of the number).</p>' +
-    '<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">' +
-    '<input type="text" id="fxBrokerInput" inputmode="numeric" autocomplete="off" placeholder="Broker MC or DOT number" style="flex:1;min-width:220px">' +
+    '<p class="small muted">Check a broker BEFORE you book — will OTR factor them? Start typing a broker name (your brokers pop up as you type) or type an MC number (or DOT, with “DOT” in front of the number).</p>' +
+    '<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-start">' +
+    '<div style="position:relative;flex:1;min-width:220px">' +
+    '<input type="text" id="fxBrokerInput" autocomplete="off" placeholder="Broker name, MC or DOT number" style="width:100%">' +
+    '<div id="fxBrokerSuggest" hidden style="position:absolute;left:0;right:0;top:calc(100% + 4px);z-index:40;background:#0d1526;border:1px solid rgba(120,150,255,.35);border-radius:10px;overflow:hidden;box-shadow:0 12px 32px rgba(0,0,0,.5)"></div>' +
+    '</div>' +
     '<button type="button" class="btn" id="fxBrokerBtn">Check broker</button>' +
     '</div>' +
     '<div id="fxBrokerResult" class="mt"></div>' +
@@ -5688,7 +5700,7 @@ async function viewFactoring(main) {
     fxApiCard +
     '<div class="card fx-card"><div class="fx-create">' +
     '<button type="button" class="btn btn-gold fx-create-btn" id="fxCreateBtn">Create Invoice</button>' +
-    '<p class="small muted fx-create-note">Opens OTR’s web portal (portal.otrsolutions.com) in its own window — sign in once with your OTR login and create the invoice there. Every invoice you submit appears in the list below automatically.</p>' +
+    '<p class="small muted fx-create-note">Opens OTR’s web portal right here on this page — sign in once with your OTR login and create the invoice there. Every invoice you submit appears in the list below automatically.</p>' +
     '</div></div>' +
     fxBrokerCard +
     (pkList.length ? '<div class="card fx-card"><h2>Paperwork packets — for new invoices</h2>' +
@@ -5697,14 +5709,44 @@ async function viewFactoring(main) {
     '<div class="card fx-card"><h2>Factored invoices — synced from OTR</h2>' +
     (fxList.length ? '<div class="fx-rows">' + fxRows + '</div>' : '<p class="empty">No invoices yet — every invoice you submit at OTR lands here automatically with OTR’s live status.</p>') +
     '</div>' +
-    '</div>';
-  // Create Invoice (owner, 2026-11-30): opens OTR's web PORTAL
-  // (portal.otrsolutions.com) in its own window — NOT the OTR app
-  // (app.otrsolutions.com) that used to be embedded here in an
-  // overlay. The portal sends X-Frame-Options: SAMEORIGIN
-  // (re-verified live 2026-11-30), so it can never render inside
-  // this page; a pop-up window is the only way it opens.
-  main.querySelector('#fxCreateBtn').addEventListener('click', () => {
+    '<div class="fx-otr-overlay" id="fxOtrOverlay" hidden>' +
+    '<div class="fx-otr-panel">' +
+    '<div class="fx-otr-head"><span class="fx-otr-title">OTR Solutions — Create Invoice</span>' +
+    '<span class="fx-otr-head-btns">' +
+    '<button type="button" class="btn btn-ghost btn-sm" id="fxOtrPopup">Open OTR portal in a new tab</button>' +
+    '<button type="button" class="btn btn-ghost btn-sm" id="fxOtrClose">Close</button>' +
+    '</span></div>' +
+    '<div class="fx-otr-loading" id="fxOtrLoading" hidden>Loading OTR’s portal…</div>' +
+    '<iframe class="fx-otr-frame" id="fxOtrFrame" width="100%" height="100%" title="OTR Solutions portal" allow="clipboard-write; camera; microphone" allowfullscreen></iframe>' +
+    '</div></div></div>';
+  // (app.otrsolutions.com), and NOT in a new browser tab. The portal
+  // sends X-Frame-Options: SAMEORIGIN (re-verified live 2026-11-30),
+  // so the frame loads it through this server's /otr-proxy, which
+  // strips the framing lock (the path is fetched fresh on first open
+  // — it changes whenever the server restarts). The frame src is
+  // assigned exactly once, while the overlay is visible at full
+  // size; closing and reopening never reloads it, so the admin's
+  // OTR session and in-progress invoice survive.
+  const overlay = main.querySelector('#fxOtrOverlay');
+  const frame = main.querySelector('#fxOtrFrame');
+  const loading = main.querySelector('#fxOtrLoading');
+  let fxOtrStarted = false;
+  frame.addEventListener('load', () => { if (fxOtrStarted) loading.hidden = true; });
+  main.querySelector('#fxCreateBtn').addEventListener('click', async () => {
+    overlay.hidden = false;
+    if (!fxOtrStarted) {
+      fxOtrStarted = true;
+      loading.hidden = false;
+      try {
+        const p = await api('/api/admin/otr-api/proxy-path');
+        frame.src = p.path;
+      } catch (e) {
+        loading.textContent = 'Could not load OTR’s portal — please try again.';
+      }
+    }
+  });
+  main.querySelector('#fxOtrClose').addEventListener('click', () => { overlay.hidden = true; });
+  main.querySelector('#fxOtrPopup').addEventListener('click', () => {
     window.open('https://portal.otrsolutions.com', 'otrPortal', 'width=1200,height=800,menubar=no,toolbar=no,location=yes,status=no,noopener');
   });
   main.querySelectorAll('[data-fx-packet]').forEach(b => b.addEventListener('click', () => {
@@ -5716,7 +5758,12 @@ async function viewFactoring(main) {
     const raw = (main.querySelector('#fxBrokerInput').value || '').trim();
     const isDot = /^dot\b/i.test(raw);
     const num = raw.replace(/\D/g, '');
-    if (!num) { box.innerHTML = '<p class="small" style="color:#f87171">Enter a broker MC or DOT number first.</p>'; return; }
+    if (!raw) { box.innerHTML = '<p class="small" style="color:#f87171">Enter a broker name, MC or DOT number first.</p>'; return; }
+    if (!num || num.length < 4) {
+      box.innerHTML = '<p><span class="pill gold">OTR checks by number</span></p>' +
+        '<p class="small muted">“' + esc(raw) + '” — OTR’s check needs the broker’s MC or DOT number. Type the number for this broker and tap Check broker again.</p>';
+      return;
+    }
     box.innerHTML = '<p class="small muted">Checking with OTR…</p>';
     fxBrokerBtn.disabled = true;
     try {
@@ -5739,6 +5786,44 @@ async function viewFactoring(main) {
     }
     fxBrokerBtn.disabled = false;
   });
+  // Broker type-ahead (owner, 2026-11-30): as the admin types a
+  // name, offer LXL's own brokers (from the rate confirmations) in
+  // a drop-down, like OTR's portal does. Numbers skip suggestions —
+  // they go straight to the check.
+  const fxBrokerInput = main.querySelector('#fxBrokerInput');
+  const fxSuggest = main.querySelector('#fxBrokerSuggest');
+  if (fxBrokerInput && fxSuggest) {
+    let fxSuggestTimer = null;
+    const hideSuggest = () => { fxSuggest.hidden = true; fxSuggest.innerHTML = ''; };
+    fxBrokerInput.addEventListener('input', () => {
+      const v = fxBrokerInput.value.trim();
+      clearTimeout(fxSuggestTimer);
+      if (v.length < 2 || /^\d+$/.test(v) || /^dot\b/i.test(v)) { hideSuggest(); return; }
+      fxSuggestTimer = setTimeout(async () => {
+        try {
+          const r = await api('/api/admin/otr-api/brokers?q=' + encodeURIComponent(v));
+          const list = (r && r.brokers) || [];
+          if (!list.length || fxBrokerInput.value.trim() !== v) { hideSuggest(); return; }
+          fxSuggest.innerHTML = list.map(b =>
+            '<div class="fx-suggest-item" style="padding:10px 12px;cursor:pointer;font-size:14px" data-broker="' + esc(b) + '">' + esc(b) + '</div>'
+          ).join('');
+          fxSuggest.hidden = false;
+          fxSuggest.querySelectorAll('.fx-suggest-item').forEach(el => {
+            el.addEventListener('mouseenter', () => { el.style.background = 'rgba(84,132,255,.18)'; });
+            el.addEventListener('mouseleave', () => { el.style.background = ''; });
+            el.addEventListener('mousedown', (ev) => {
+              ev.preventDefault();
+              fxBrokerInput.value = el.dataset.broker;
+              hideSuggest();
+              fxBrokerInput.focus();
+            });
+          });
+        } catch (e) { hideSuggest(); }
+      }, 180);
+    });
+    fxBrokerInput.addEventListener('blur', () => setTimeout(hideSuggest, 150));
+    fxBrokerInput.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); hideSuggest(); fxBrokerBtn.click(); } });
+  }
 }
 
 function detailBox(label, value, goldBorder) {

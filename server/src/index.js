@@ -5560,11 +5560,12 @@ app.post('/api/factoring-sync', otrSyncGuard, (req, res) => {
 // the API is not configured. Stage access was granted 2026-11-30; the
 // stage sandbox holds no live LXL data, so until OTR issues production
 // access the board sync above remains the source of the factored list.
-// Create Invoice opens the OTR web portal (portal.otrsolutions.com)
-// in a pop-up window (owner, 2026-11-30 — he rejected the embedded
-// OTR app; the portal sends X-Frame-Options: SAMEORIGIN, re-verified
-// live 2026-11-30, so it cannot be framed inside the page). The API
-// adds Broker Check + status around it.
+// Create Invoice shows the OTR web portal (portal.otrsolutions.com)
+// in the small on-page window (owner, 2026-11-30 — he rejected both
+// the embedded OTR app and a new browser tab). The portal sends
+// X-Frame-Options: SAMEORIGIN (re-verified live 2026-11-30), so the
+// window loads it through this server's proxy — see "OTR portal
+// window proxy" below. The API adds Broker Check + status around it.
 const OTR_API = {
   base: (process.env.OTR_API_BASE || '').replace(/\/+$/, ''),
   username: process.env.OTR_API_USERNAME || '',
@@ -5668,6 +5669,119 @@ admin.get('/otr-api/broker-check', async (req, res) => {
     res.json({ ok: true, decision, stage: otrApiStage(), message: message || 'OTR answered with no message.' });
   } catch (e) {
     res.status(e.status || 502).json({ ok: false, error: e.message || 'OTR broker check failed' });
+  }
+});
+
+// Broker name suggestions for the Broker Check box (owner, 2026-11-30):
+// as the admin types, offer the brokers from LXL's own rate
+// confirmations — the same type-ahead feel as OTR's portal. The API
+// itself checks by number only, so a picked name still needs its MC.
+admin.get('/otr-api/brokers', (req, res) => {
+  const q = String(req.query.q || '').trim();
+  if (q.length < 2) return res.json({ ok: true, brokers: [] });
+  const rows = db
+    .prepare(
+      "SELECT DISTINCT broker FROM rate_confirmations WHERE broker IS NOT NULL AND broker != '' AND broker LIKE ? ORDER BY broker LIMIT 10",
+    )
+    .all('%' + q.replace(/[%_]/g, '') + '%');
+  res.json({ ok: true, brokers: rows.map((r) => r.broker) });
+});
+
+// --- OTR portal window proxy (owner, 2026-11-30) --------------------------
+// Create Invoice must show OTR's web PORTAL (portal.otrsolutions.com)
+// in the small on-page window — not the OTR app, not a new tab. The
+// portal sends X-Frame-Options: SAMEORIGIN (re-verified live
+// 2026-11-30), so no browser will frame it directly. This proxy is
+// the workaround: the portal page loads /otr-proxy/<token>/… from
+// THIS server, which fetches each portal page, strips the framing
+// locks and rewrites the portal's own URLs to stay inside the proxy.
+// The token is random per server boot and is only handed to signed-in
+// admins; OTR's own login still gates everything behind it.
+const OTR_PORTAL_ORIGIN = 'https://portal.otrsolutions.com';
+const otrProxyToken = crypto.randomBytes(18).toString('hex');
+admin.get('/otr-api/proxy-path', (_req, res) => res.json({ ok: true, path: '/otr-proxy/' + otrProxyToken + '/' }));
+
+async function readProxyBody(req) {
+  if (req.body != null) {
+    if (Buffer.isBuffer(req.body)) return req.body;
+    if (typeof req.body === 'string') return Buffer.from(req.body);
+    if (typeof req.body === 'object' && Object.keys(req.body).length) {
+      const ct = req.headers['content-type'] || '';
+      if (ct.includes('application/x-www-form-urlencoded'))
+        return Buffer.from(new URLSearchParams(req.body).toString());
+      if (ct.includes('application/json')) return Buffer.from(JSON.stringify(req.body));
+    }
+    if (req.method === 'GET' || req.method === 'HEAD') return undefined;
+  }
+  const chunks = [];
+  for await (const c of req) chunks.push(c);
+  return chunks.length ? Buffer.concat(chunks) : undefined;
+}
+
+app.use('/otr-proxy', async (req, res) => {
+  const prefix = '/' + otrProxyToken;
+  try {
+    if (req.path !== prefix && !req.path.startsWith(prefix + '/')) return res.status(404).end();
+    const sub = req.path.slice(prefix.length) || '/';
+    const qs = req.url.includes('?') ? req.url.slice(req.url.indexOf('?')) : '';
+    const headers = {};
+    for (const h of ['user-agent', 'accept', 'accept-language', 'content-type', 'cookie', 'x-requested-with'])
+      if (req.headers[h]) headers[h] = req.headers[h];
+    if (req.headers.referer)
+      headers.referer = req.headers.referer
+        .replace(/^https?:\/\/[^/]+/, OTR_PORTAL_ORIGIN)
+        .split('/otr-proxy/' + otrProxyToken)
+        .join('');
+    if (req.headers.origin) headers.origin = OTR_PORTAL_ORIGIN;
+    const body = await readProxyBody(req);
+    const r = await fetch(OTR_PORTAL_ORIGIN + sub + qs, {
+      method: req.method,
+      headers,
+      body: req.method === 'GET' || req.method === 'HEAD' ? undefined : body,
+      redirect: 'manual',
+      signal: AbortSignal.timeout(60000),
+    });
+    res.status(r.status);
+    r.headers.forEach((v, k) => {
+      const lk = k.toLowerCase();
+      if (
+        ['x-frame-options', 'content-security-policy', 'content-length', 'content-encoding', 'transfer-encoding', 'set-cookie'].includes(lk)
+      )
+        return;
+      if (lk === 'location') {
+        let loc = v;
+        if (loc.startsWith(OTR_PORTAL_ORIGIN)) loc = '/otr-proxy/' + otrProxyToken + loc.slice(OTR_PORTAL_ORIGIN.length);
+        else if (loc.startsWith('/')) loc = '/otr-proxy/' + otrProxyToken + loc;
+        res.setHeader('location', loc);
+        return;
+      }
+      res.setHeader(k, v);
+    });
+    const setCookies = typeof r.headers.getSetCookie === 'function' ? r.headers.getSetCookie() : [];
+    for (const c of setCookies) {
+      const rewritten =
+        c.replace(/;\s*domain=[^;]*/gi, '').replace(/;\s*path=[^;]*/gi, '').replace(/;\s*samesite=[^;]*/gi, '') +
+        '; Path=/otr-proxy/' +
+        otrProxyToken +
+        '/';
+      res.append('set-cookie', rewritten);
+    }
+    const buf = Buffer.from(await r.arrayBuffer());
+    const ct = r.headers.get('content-type') || '';
+    let out = buf;
+    if (/text\/html|text\/css/.test(ct)) {
+      const text = buf
+        .toString('utf8')
+        .split('//portal.otrsolutions.com')
+        .join('/otr-proxy/' + otrProxyToken)
+        .split(OTR_PORTAL_ORIGIN)
+        .join('/otr-proxy/' + otrProxyToken)
+        .replace(/([\s"'=(])\/(?!\/)/g, '$1/otr-proxy/' + otrProxyToken + '/');
+      out = Buffer.from(text, 'utf8');
+    }
+    res.send(out);
+  } catch (e) {
+    if (!res.headersSent) res.status(502).send('OTR’s portal could not be reached. Please try again.');
   }
 });
 
