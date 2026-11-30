@@ -5740,6 +5740,17 @@ async function viewFactoring(main) {
       try {
         const p = await api('/api/admin/otr-api/proxy-path');
         frame.src = p.path;
+        // The portal's own load event can lag far behind its
+        // proxied subresources, long after the page inside is
+        // already usable — so also watch the frame document
+        // itself (same-origin through the proxy) and drop the
+        // loading strip as soon as it has real content.
+        const fxLoadWatch = setInterval(() => {
+          let has = false;
+          try { const d = frame.contentDocument; has = !!(d && d.body && d.body.children.length); } catch (e) {}
+          if (has || loading.hidden) { loading.hidden = true; clearInterval(fxLoadWatch); }
+        }, 500);
+        setTimeout(() => clearInterval(fxLoadWatch), 30000);
       } catch (e) {
         loading.textContent = 'Could not load OTR’s portal — please try again.';
       }
