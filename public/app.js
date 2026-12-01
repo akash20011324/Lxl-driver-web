@@ -3222,7 +3222,7 @@ async function viewLoads(main) {
 
   main.querySelectorAll('[data-delete-load]').forEach((b) => b.addEventListener('click', async () => {
     const l = list.find((x) => String(x.id) === b.dataset.deleteLoad);
-    if (!(await confirmModal({ title: 'Delete load', message: 'Delete load ' + (l ? l.reference : '') + '? This removes the load completely. This can\'t be undone.', confirmLabel: 'Delete', danger: true }))) return;
+    if (!(await confirmModal({ title: 'Delete load', message: 'Delete load ' + (l ? l.reference : '') + '? This removes the load completely, and it stays deleted — it will not come back from email imports. This can\'t be undone.', confirmLabel: 'Delete', danger: true }))) return;
     try {
       await api('/api/admin/loads/' + b.dataset.deleteLoad, { method: 'DELETE' });
       toast('Load deleted.', 'ok');
@@ -5605,7 +5605,7 @@ async function viewRateCons(main) {
     if (r && r.url) downloadFile(r.url, r.filename, false, r.mimeType);
   }));
   main.querySelectorAll('[data-rc-del]').forEach(b => b.addEventListener('click', async () => {
-    if (!(await confirmModal({ title: 'Delete rate confirmation', message: 'Delete this rate confirmation?', confirmLabel: 'Delete', danger: true }))) return;
+    if (!(await confirmModal({ title: 'Delete rate confirmation', message: 'Delete this rate confirmation? Its load will be cancelled and deleted too, and neither one will come back. This can\'t be undone.', confirmLabel: 'Delete', danger: true }))) return;
     try { await api('/api/admin/rate-confirmations/' + b.dataset.rcDel, { method: 'DELETE' }); toast('Rate confirmation deleted.', 'ok'); renderAdminView('ratecons'); }
     catch (err) { showError(err); }
   }));

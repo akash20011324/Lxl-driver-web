@@ -4120,12 +4120,69 @@ admin.post('/loads/:id/edit', (req, res) => {
 // Delete a load outright (admin only): the load, its documents and
 // their stored files go; rate confirmations keep their record with the
 // load link cleared. Replaces the old cancel flow in the portal.
-admin.delete('/loads/:id', (req, res) => {
-  const load = db.prepare('SELECT * FROM loads WHERE id = ?').get(req.params.id);
-  if (!load) return err(res, 404, 'Load not found');
+// --- Deleted-load tombstones (owner, 2026-12-01) -------------------
+// When the owner deletes a load or a rate confirmation in the
+// portal, that load is CANCELLED — it must stay deleted. Before
+// this fix, deleting a load left its rate-con row behind
+// (loadId=NULL) and the daily email import recreated the load from
+// the same email still sitting in the mailbox; deleting the rate
+// con was undone the same way. Every portal delete now writes a
+// tombstone (load reference + rate-con file fingerprint + Outlook
+// message id), and every automatic creation path — createRateCon,
+// findOrCreateLoadFromRc and the daily import — refuses a
+// tombstoned reference or fingerprint. A tombstone is removed only
+// by hand, on the owner's word.
+function ensureDeletedRefsTable() {
+  db.prepare(
+    `CREATE TABLE IF NOT EXISTS deleted_load_refs (
+       id INTEGER PRIMARY KEY AUTOINCREMENT,
+       reference TEXT,
+       bareRef TEXT,
+       fileHash TEXT,
+       outlookMessageId TEXT,
+       reason TEXT,
+       createdAt TEXT
+     )`,
+  ).run();
+}
+function tombstoneInsert(reference, fileHash, outlookMessageId, reason) {
+  db.prepare('INSERT INTO deleted_load_refs (reference, bareRef, fileHash, outlookMessageId, reason, createdAt) VALUES (?, ?, ?, ?, ?, ?)').run(
+    reference || null,
+    reference ? String(reference).replace(/^LXL-/i, '') : null,
+    fileHash || null,
+    outlookMessageId || null,
+    reason || null,
+    now(),
+  );
+}
+function isTombstoned({ reference, fileHash, outlookMessageId }) {
+  try {
+    ensureDeletedRefsTable();
+    if (fileHash && db.prepare('SELECT id FROM deleted_load_refs WHERE fileHash = ?').get(fileHash)) return true;
+    if (outlookMessageId && db.prepare('SELECT id FROM deleted_load_refs WHERE outlookMessageId = ?').get(outlookMessageId)) return true;
+    if (reference) {
+      const bare = String(reference).replace(/^LXL-/i, '');
+      if (db.prepare('SELECT id FROM deleted_load_refs WHERE bareRef = ? OR reference = ?').get(bare, reference)) return true;
+    }
+  } catch (e) {
+    console.error('tombstone check failed', e);
+  }
+  return false;
+}
+// Deletes a load with exactly the cleanup the load-delete route
+// has always done (documents + their file rows, deadhead legs,
+// broker access, cash links; rate cons unlinked, not deleted),
+// plus a tombstone for the load's reference and for every linked
+// rate con's fingerprint/message id. Returns the stored file rows
+// whose bytes the caller unlinks after the transaction.
+function deleteLoadCascade(load, reason) {
+  ensureDeletedRefsTable();
   const docs = db.prepare('SELECT * FROM documents WHERE loadId = ?').all(load.id);
   const storedFiles = docs.map((d) => getFileRow(d.fileId)).filter(Boolean);
+  const rcs = db.prepare('SELECT * FROM rate_confirmations WHERE loadId = ?').all(load.id);
   withTransaction(db, () => {
+    tombstoneInsert(load.reference, null, null, reason);
+    for (const rc of rcs) tombstoneInsert(rc.reference || load.reference, rc.fileHash, rc.outlookMessageId, reason);
     db.prepare('DELETE FROM documents WHERE loadId = ?').run(load.id);
     for (const d of docs) db.prepare('DELETE FROM files WHERE id = ?').run(d.fileId);
     db.prepare('UPDATE rate_confirmations SET loadId = NULL WHERE loadId = ?').run(load.id);
@@ -4134,6 +4191,13 @@ admin.delete('/loads/:id', (req, res) => {
     db.prepare('UPDATE cash_entries SET loadId = NULL WHERE loadId = ?').run(load.id);
     db.prepare('DELETE FROM loads WHERE id = ?').run(load.id);
   });
+  return storedFiles;
+}
+
+admin.delete('/loads/:id', (req, res) => {
+  const load = db.prepare('SELECT * FROM loads WHERE id = ?').get(req.params.id);
+  if (!load) return err(res, 404, 'Load not found');
+  const storedFiles = deleteLoadCascade(load, 'load deleted in portal');
   for (const f of storedFiles) {
     try {
       fs.unlinkSync(path.join(UPLOADS_DIR, f.storedFilename));
@@ -6335,6 +6399,25 @@ async function getOtrTls() {
       if (qgProxy) impitOpts.proxyUrl = qgProxy;
       otrTlsClient = new Impit(impitOpts);
       console.log('[OTR-PROXY] tls client ready, egress=' + (qgProxy ? 'quotaguard-static' : 'direct'));
+      // One-time egress diagnostic (owner, 2026-12-01): log the
+      // address the outside world sees for this client, twice in a
+      // row — if the two answers differ, the exit address changes
+      // mid-session, which is the remaining suspect for OTR
+      // refusing the window's login (a real browser's address
+      // never changes mid-login).
+      (async () => {
+        try {
+          const seen = [];
+          for (let i = 0; i < 2; i++) {
+            const cr = await otrTlsClient.fetch('http://ip.quotaguard.com/', {});
+            const cb = Buffer.from(await cr.arrayBuffer());
+            seen.push(cb.toString('utf8').trim());
+          }
+          console.log('[OTR-PROXY] egress check: ' + seen.join(' then ') + (seen[0] === seen[1] ? ' (stable)' : ' (CHANGES mid-session)'));
+        } catch (e) {
+          console.log('[OTR-PROXY] egress check failed:', e && e.message ? e.message : e);
+        }
+      })();
       return otrTlsClient;
     })();
     otrTlsInit.catch(() => { otrTlsInit = null; });
@@ -9304,6 +9387,12 @@ async function createRateCon({ loadId, reference, pickupState, deliveryState, pi
   const bareRef = String(ref || '').replace(/^LXL-/i, '');
   if (['127657', '9841352', '10425782', '1580304', '3020150', '3012815', '3002349', '3127767'].includes(bareRef))
     throw Object.assign(new Error('This load number is on the do-not-import list (cancelled, fake, or not a rate confirmation)'), { status: 400 });
+  // Portal-deleted loads / rate cons (owner, 2026-12-01): a
+  // tombstone blocks re-creation — unless this rate con is being
+  // attached to a load that exists right now, which means the
+  // admin deliberately has this load and wants the paperwork on it.
+  if (!load && (isTombstoned({ reference: ref }) || (fileHash && isTombstoned({ fileHash }))))
+    throw Object.assign(new Error('This load was deleted in the portal (cancelled) — deleted loads and rate confirmations stay deleted'), { status: 400 });
   const pState = pickupState || (load && stateFromAddress(load.pickupLocation)) || detected.pickupState || null;
   const dState = deliveryState || (load && stateFromAddress(load.deliveryLocation)) || detected.deliveryState || null;
   const pDate = pickupDate || (load && dateInZone(load.pickupAt, load.pickupTimezone)) || detected.pickupDate || null;
@@ -10198,6 +10287,10 @@ async function runRcImportStep(rawState, { resumeSaved = false } = {}) {
           if (!/rate|confirm|load|tender|booking|signed|agreement|\d{5,}/i.test(subject)) { run.examined.add(exKey); counts.notRc += 1; continue; }
           run.examined.add(exKey);
           if (db.prepare('SELECT id FROM rate_confirmations WHERE outlookMessageId = ?').get(m.id)) { counts.alreadyHave += 1; continue; }
+          // Portal-deleted paperwork (owner, 2026-12-01): this
+          // message's rate con was deleted in the portal — never
+          // import it or its load again.
+          if (isTombstoned({ outlookMessageId: m.id })) { counts.alreadyHave += 1; continue; }
           processed += 1;
           try {
             const atts = await outlookGraph(accessToken, `/me/messages/${encodeURIComponent(m.id)}/attachments?$select=id,name,contentType,size`);
@@ -10221,6 +10314,13 @@ async function runRcImportStep(rawState, { resumeSaved = false } = {}) {
               if (!key) {
                 counts.heldOut += 1;
                 if (counts.heldOutSubjects.length < 10) counts.heldOutSubjects.push(subject + ' (no load number found)');
+                break;
+              }
+              // Portal-deleted loads (owner, 2026-12-01): this load
+              // was cancelled and deleted in the portal — never
+              // recreate it or its rate con from this email.
+              if (isTombstoned({ reference: f.lxlRef || (f.loadRef ? lxlLoadRef(f.loadRef) : null) })) {
+                counts.blockedDeleted = (counts.blockedDeleted || 0) + 1;
                 break;
               }
               // Owner's CORRECTED rule (2026-11-19): the OTR paid
@@ -10449,6 +10549,10 @@ async function findOrCreateLoadFromRc(fileBuffer, subject, routeOverride) {
   const fileHash = crypto.createHash('sha256').update(fileBuffer).digest('hex');
   const dup = db.prepare('SELECT * FROM rate_confirmations WHERE fileHash = ?').get(fileHash);
   if (dup) return { duplicateRc: dup };
+  // Portal-deleted paperwork (owner, 2026-12-01) never recreates
+  // its load — see the tombstone block at the load-delete route.
+  if (isTombstoned({ fileHash }))
+    throw Object.assign(new Error('This rate confirmation was deleted in the portal (load cancelled) — it stays deleted'), { status: 400 });
   const text = await extractFileText(fileBuffer);
   const f = extractRcLoadFields(text || '', subject || '');
   // Admin route correction (owner, 2026-11-25): the upload form's
@@ -10471,6 +10575,8 @@ async function findOrCreateLoadFromRc(fileBuffer, subject, routeOverride) {
   }
   const ref = f.lxlRef || (f.loadRef ? lxlLoadRef(f.loadRef) : null);
   if (!ref) throw Object.assign(new Error('No load number could be read from this rate confirmation — pick the load manually.'), { status: 400 });
+  if (isTombstoned({ reference: ref }))
+    throw Object.assign(new Error('Load ' + ref + ' was deleted in the portal (cancelled) — it stays deleted'), { status: 400 });
   let load = db.prepare('SELECT * FROM loads WHERE reference = ?').get(ref);
   if (!load && f.loadRef) load = db.prepare('SELECT * FROM loads WHERE reference = ?').get(f.loadRef);
   if (load) return { load, created: false };
@@ -10875,6 +10981,19 @@ admin.post('/outlook/send-documents', async (req, res) => {
 admin.delete('/rate-confirmations/:id', (req, res) => {
   const row = db.prepare('SELECT * FROM rate_confirmations WHERE id = ?').get(req.params.id);
   if (!row) return err(res, 404, 'Rate confirmation not found');
+  // Owner (2026-12-01): deleting a rate confirmation means the load
+  // is CANCELLED — the load is deleted with it, and a tombstone
+  // keeps both from ever being re-imported from the mailbox.
+  const load = row.loadId ? db.prepare('SELECT * FROM loads WHERE id = ?').get(row.loadId) : null;
+  let loadFiles = [];
+  if (load) {
+    loadFiles = deleteLoadCascade(load, 'rate confirmation deleted in portal');
+  } else {
+    ensureDeletedRefsTable();
+    withTransaction(db, () => {
+      tombstoneInsert(row.reference, row.fileHash, row.outlookMessageId, 'rate confirmation deleted in portal');
+    });
+  }
   db.prepare('DELETE FROM rate_confirmations WHERE id = ?').run(row.id);
   if (row.fileId) {
     const f = getFileRow(row.fileId);
@@ -10887,7 +11006,14 @@ admin.delete('/rate-confirmations/:id', (req, res) => {
       }
     }
   }
-  res.json({ ok: true });
+  for (const f of loadFiles) {
+    try {
+      fs.unlinkSync(path.join(UPLOADS_DIR, f.storedFilename));
+    } catch {
+      // file already gone — ignore
+    }
+  }
+  res.json({ ok: true, loadDeleted: load ? load.reference : null });
 });
 
 // --- Equipment document date auto-detection -------------------------------
