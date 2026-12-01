@@ -11993,6 +11993,31 @@ app.get('*', (req, res) => {
 // ---------------------------------------------------------------------------
 // Errors / 404 / start
 // ---------------------------------------------------------------------------
+// One-off (owner, 2026-12-01): his ~$1,800 repairs receipt, uploaded from
+// the app on Nov 30 with no load assigned, was filed as a fuel receipt, so
+// it sat invisible in the truck's fuel totals instead of Documents →
+// Expenses — no load. The owner confirmed it is repairs: re-file it as an
+// expense receipt (kind 'receipt', category 'repairs') so it shows in
+// Expenses — no load and stops counting as fuel. Guarded to exactly that
+// upload (his driver account, unattached, $1,800–$1,899, Nov 30–Dec 1);
+// idempotent — after the move the row no longer matches.
+function refileRepairsReceipt20261201() {
+  try {
+    const u = db.prepare("SELECT id FROM users WHERE role = 'driver' AND name LIKE 'Akash%' ORDER BY id LIMIT 1").get();
+    if (!u) { console.log('[DOC-FIX] driver not found — skipped'); return; }
+    const rows = db.prepare(
+      "SELECT id, amountCents, category, createdAt FROM documents WHERE driverId = ? AND loadId IS NULL AND kind = 'fuel_receipt' AND (category IS NULL OR category = 'fuel') AND amountCents >= 180000 AND amountCents < 190000 AND createdAt >= '2026-11-30' AND createdAt < '2026-12-02'",
+    ).all(u.id);
+    for (const r of rows) {
+      db.prepare("UPDATE documents SET kind = 'receipt', category = 'repairs' WHERE id = ?").run(r.id);
+      console.log(`[DOC-FIX] refiled document ${r.id} ($${(r.amountCents / 100).toFixed(2)}, uploaded ${r.createdAt}) from fuel to repairs expense (no load)`);
+    }
+    if (!rows.length) console.log('[DOC-FIX] no matching misfiled receipt found (already fixed or none)');
+  } catch (e) {
+    console.error('[DOC-FIX] failed', e);
+  }
+}
+
 app.use((_req, res) => err(res, 404, 'Not found'));
 
 app.use((e, _req, res, _next) => {
@@ -12007,6 +12032,7 @@ app.listen(PORT, () => {
   console.log(`LXL Driver API listening on http://localhost:${PORT} (data: ${DATA_DIR})`);
   backfillRateConDetails();
   repairImportedLoadData();
+  refileRepairsReceipt20261201();
   // Relay fuel-transaction sync: once on boot, then every 30 minutes.
   // A quiet no-op unless RELAY_API_KEY is set in the environment.
   void syncRelayTransactions();
