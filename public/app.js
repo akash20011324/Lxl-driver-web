@@ -3318,7 +3318,8 @@ async function viewDocuments(main) {
     const cards = (Array.isArray(folderDrivers) ? folderDrivers : []).map((d) => {
       const mine = allLoads.filter((l) => String(l.driverId) === String(d.id));
       const mineIds = new Set(mine.map((l) => l.id));
-      const docCount = allDocs.filter((x) => x.loadId != null && mineIds.has(x.loadId)).length;
+      const docCount = allDocs.filter((x) => x.loadId != null && mineIds.has(x.loadId)).length +
+        allDocs.filter((x) => x.loadId == null && x.kind === 'receipt' && String(x.driverId) === String(d.id)).length;
       return folderCardHtml(d.id, d.name, folderUnitsSub(units, d.id),
         folderStatHtml('Loads', mine.length) + folderStatHtml('Documents', docCount));
     });
@@ -3361,7 +3362,16 @@ async function viewDocuments(main) {
     const d = (Array.isArray(folderDrivers) ? folderDrivers : []).find((x) => String(x.id) === String(state.docsFolder));
     return d ? d.name : 'Driver';
   })();
+  // Expense receipts with NO load (owner, 2026-11-30): a driver can
+  // upload an expense receipt from the app while no load is
+  // assigned. Those were saved but invisible here — this page only
+  // showed papers grouped under a load — so they get their own
+  // Expenses card below. FUEL receipts do NOT go in it (owner's
+  // rule: expenses only); unattached fuel still counts in Trucks.
+  const expenseDocs = (Array.isArray(docs) ? docs : []).filter(d =>
+    d.loadId == null && d.kind === 'receipt' && String(d.driverId) === String(state.docsFolder));
   const docById = new Map(docList.map(d => [d.id, d]));
+  for (const d of expenseDocs) docById.set(d.id, d);
   const selected = new Set();
   const shortPlace = (a) => (a || '').split(',').pop().replace(/\s*\d{5}(-\d{4})?\s*$/, '').trim();
   const typeDocs = (loadId, t) => (byLoad.get(loadId) || []).filter(d => KINDS[t].kinds.includes(d.kind));
@@ -3407,13 +3417,26 @@ async function viewDocuments(main) {
       TYPE_ORDER.map(t => panelHtml(load, t)).join('') + '</div>';
   };
 
+  const expenseHtml =
+    '<div class="card doc-expenses"><div class="doc-load-head"><div>' +
+    '<div class="doc-load-ref">Expenses — no load</div>' +
+    '<div class="muted">Expense receipts ' + esc(folderDriverName) + ' uploaded from the app with no load assigned. Fuel receipts are not kept here.</div>' +
+    '</div></div>' +
+    '<div class="doc-btns"><button class="doc-btn" data-doc-btn="expenses:receipt">Expense Receipts (' + expenseDocs.length + ')</button></div>' +
+    '<div class="doc-panel" data-doc-panel="expenses:receipt" hidden>' +
+    (expenseDocs.length
+      ? '<label class="doc-selectall"><input type="checkbox" data-doc-all="expenses:receipt"> Select all</label>' + expenseDocs.map(docRow).join('')
+      : '<p class="empty">No expense receipts yet</p>') +
+    '</div></div>';
+
   main.innerHTML = '<div class="docs-page" id="docsPage">' +
     '<button class="btn btn-ghost btn-sm folder-back" type="button" id="docsFolderBack">← All drivers</button>' +
     '<div class="rc-head"><h1>' + esc(folderDriverName) + ' — Documents</h1>' +
     '<input id="docsSearch" class="docs-search" type="search" placeholder="Search load # — e.g. 2038499" autocomplete="off"></div>' +
 
     '<p class="docs-quote">“Every mile counts. Every paper proves it.”</p>' +
-    (shown.length ? shown.map(sectionHtml).join('') : '<div class="card"><p class="empty">No documents yet.</p></div>') +
+    expenseHtml +
+    (shown.length ? shown.map(sectionHtml).join('') : (expenseDocs.length ? '' : '<div class="card"><p class="empty">No documents yet.</p></div>')) +
     '<p class="docs-nomatch" id="docsNoMatch" hidden>No load matches that number.</p>' +
     '<div class="docs-sendbar" id="docsSendBar" hidden><span id="docsSendCount"></span>' +
     '<button class="btn" id="docsSendOpen">Send to broker</button>' +
