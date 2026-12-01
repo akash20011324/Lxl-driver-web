@@ -6313,7 +6313,11 @@ async function getOtrTls() {
   if (otrTlsMod) return otrTlsMod;
   if (!otrTlsInit) {
     otrTlsInit = (async () => {
-      const mod = await import('node-tls-client');
+      const raw = await import('node-tls-client');
+      // The usable exports live on .default with a dynamic import;
+      // the namespace's own Session binding throws, which is why
+      // the first deployed attempt silently fell back to h2.
+      const mod = raw.default && raw.default.Session ? raw.default : raw;
       await mod.initTLS();
       otrTlsMod = mod;
       return mod;
@@ -6405,7 +6409,10 @@ app.use('/otr-proxy', async (req, res) => {
           body: req.method === 'GET' || req.method === 'HEAD' ? undefined : body,
         });
         via = 'tls-chrome';
-      } catch { r = null; }
+      } catch (e) {
+        console.log('[OTR-PROXY] tls transport failed:', e && e.message ? e.message : e);
+        r = null;
+      }
     }
     if (!r) {
       try {
