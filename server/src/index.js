@@ -5991,9 +5991,13 @@ admin.get('/otr-api/brokers', (req, res) => {
 // built for server systems: broker check -> POST /invoices (creates
 // AND submits; verified live on stage 2026-12-01: 201, invoiceId
 // returned, status Pending, schedule assigned) -> document upload.
-// The upload is the one piece OTR's stage sandbox refuses (a uniform
-// 500 for every request shape tried), so its result is reported to
-// the admin exactly as OTR answers it — never faked as sent.
+// Upload contract (fixed 2026-12-01 per OTR's own Upload File docs
+// + Michael Ramcharan's log review): multipart fields ItemPkey (the
+// invoiceId), InvoiceDocTypes (1 = POD/delivery BOL, 3 = rate
+// confirmation), DocumentType = 'invoice-file-upload' and the
+// required SendEmail flag. Verified live on stage: HTTP 200 "File
+// uploaded successfully". OTR's answer is still reported to the
+// admin exactly as OTR answers it — never faked as sent.
 function ensureOtrInvoiceSchema() {
   try {
     const cols = db.prepare('PRAGMA table_info(loads)').all().map((c) => c.name);
@@ -6238,8 +6242,10 @@ admin.post('/otr-api/invoices/:invoiceId/attach', async (req, res) => {
   try {
     const pdf = await otrFileAsPdf(fileRow);
     const fd = new FormData();
-    fd.append('invoiceId', String(req.params.invoiceId));
-    fd.append('invoiceDocType', String(docType));
+    fd.append('ItemPkey', String(req.params.invoiceId));
+    fd.append('InvoiceDocTypes', String(docType));
+    fd.append('DocumentType', 'invoice-file-upload');
+    fd.append('SendEmail', 'true');
     fd.append('file', new Blob([pdf], { type: 'application/pdf' }), (fileRow.originalFilename || label).replace(/\.pdf$/i, '') + '.pdf');
     const r = await otrApiUpload(fd);
     const data = await r.json().catch(() => null);
