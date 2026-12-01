@@ -6298,29 +6298,29 @@ function h2ToFetchLike({ status, headersObj, setCookies, buf }) {
 // (see the [OTR-PROXY] trace work above). Real browsers sign in
 // fine — including the factoring sync's browser, from a
 // datacenter — so the tell is the connection fingerprint itself.
-// node-tls-client (bogdanfinn tls-client) reproduces a real
-// Chrome profile's TLS + HTTP/2 fingerprints. It loads lazily and
+// The fingerprint engine is impit (Apify's impersonating HTTP
+// client, Chrome profile): node-tls-client was tried first but
+// its native library cannot load on Render's musl-based runtime
+// (__vfprintf_chk symbol missing — confirmed in the Render log),
+// while impit ships a musl build. It loads lazily and
 // dynamically: if it is missing or fails anywhere, the proxy
 // silently keeps the old h2/fetch chain, so this can never take
 // the portal down. Static assets and multipart uploads keep the
-// old transport (assets load fine today, and tls-client's
-// string body would corrupt binary uploads); pages, form posts
-// and API calls go through Chrome's fingerprint, with a matching
-// Chrome user-agent so the request is consistently one browser.
+// old transport (assets load fine today, and a form post's bytes
+// must pass through untouched); pages, form posts and API calls
+// go through Chrome's fingerprint, with the matching Chrome
+// user-agent so the request is consistently one browser.
 let otrTlsInit = null;
-let otrTlsMod = null;
+let otrTlsClient = null;
 async function getOtrTls() {
-  if (otrTlsMod) return otrTlsMod;
+  if (otrTlsClient) return otrTlsClient;
   if (!otrTlsInit) {
     otrTlsInit = (async () => {
-      const raw = await import('node-tls-client');
-      // The usable exports live on .default with a dynamic import;
-      // the namespace's own Session binding throws, which is why
-      // the first deployed attempt silently fell back to h2.
-      const mod = raw.default && raw.default.Session ? raw.default : raw;
-      await mod.initTLS();
-      otrTlsMod = mod;
-      return mod;
+      const raw = await import('impit');
+      const Impit = raw.Impit || (raw.default && raw.default.Impit);
+      if (typeof Impit !== 'function') throw new Error('impit: no Impit export');
+      otrTlsClient = new Impit({ browser: 'chrome' });
+      return otrTlsClient;
     })();
     otrTlsInit.catch(() => { otrTlsInit = null; });
   }
@@ -6328,45 +6328,42 @@ async function getOtrTls() {
 }
 const OTR_TLS_STATIC = /\.(?:js|mjs|css|png|jpe?g|gif|svg|ico|webp|avif|woff2?|ttf|otf|map|mp4|webm)$/i;
 async function otrRequestTls({ method, url, headers, body }) {
-  const mod = await getOtrTls();
-  const fn0 = String(method || 'GET').toLowerCase();
+  const client = await getOtrTls();
+  const m = String(method || 'GET').toUpperCase();
   const h = { ...headers };
   h['user-agent'] =
-    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Safari/537.36';
-  h['sec-ch-ua'] = '"Chromium";v="154", "Google Chrome";v="154", "Not?A_Brand";v="99"';
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
+  h['sec-ch-ua'] = '"Chromium";v="124", "Google Chrome";v="124", "Not?A_Brand";v="99"';
   h['sec-ch-ua-mobile'] = '?0';
   h['sec-ch-ua-platform'] = '"Windows"';
   delete h['accept-encoding'];
-  const session = new mod.Session({ clientIdentifier: mod.ClientIdentifier.chrome_154, timeout: 60000 });
-  try {
-    const fn = session[fn0];
-    if (typeof fn !== 'function') throw new Error('tls-client: no method ' + fn0);
-    const resp = await fn.call(session, url, {
-      headers: h,
-      body: body && fn0 !== 'get' && fn0 !== 'head' ? body.toString('utf8') : undefined,
-      followRedirects: false,
-    });
-    const buf = Buffer.from(await resp.text(), 'utf8');
-    const setCookies = [];
-    const map = new Map();
-    for (const [k, v] of Object.entries(resp.headers || {})) {
-      const lk = k.toLowerCase();
-      const vals = Array.isArray(v) ? v.map(String) : [String(v)];
-      if (lk === 'set-cookie') { setCookies.push(...vals); continue; }
-      map.set(lk, vals.join(', '));
+  const resp = await client.fetch(url, {
+    method: m,
+    headers: h,
+    body: body && m !== 'GET' && m !== 'HEAD' ? body : undefined,
+    redirect: 'manual',
+  });
+  const buf = Buffer.from(await resp.arrayBuffer());
+  const setCookies = [];
+  if (typeof resp.headers.getSetCookie === 'function') setCookies.push(...resp.headers.getSetCookie());
+  const map = new Map();
+  resp.headers.forEach((v, k) => {
+    const lk = String(k).toLowerCase();
+    if (lk === 'set-cookie') {
+      if (!setCookies.length && v) setCookies.push(v);
+      return;
     }
-    return {
-      status: resp.status,
-      headers: {
-        forEach: (cb) => map.forEach((v, k) => cb(v, k)),
-        get: (name) => (name.toLowerCase() === 'set-cookie' ? null : (map.get(name.toLowerCase()) ?? null)),
-        getSetCookie: () => setCookies,
-      },
-      arrayBuffer: async () => buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength),
-    };
-  } finally {
-    try { await session.close(); } catch {}
-  }
+    map.set(lk, String(v));
+  });
+  return {
+    status: resp.status,
+    headers: {
+      forEach: (cb) => map.forEach((v, k) => cb(v, k)),
+      get: (name) => (name.toLowerCase() === 'set-cookie' ? null : (map.get(name.toLowerCase()) ?? null)),
+      getSetCookie: () => setCookies,
+    },
+    arrayBuffer: async () => buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength),
+  };
 }
 
 app.use('/otr-proxy', async (req, res) => {
@@ -6408,7 +6405,7 @@ app.use('/otr-proxy', async (req, res) => {
           headers,
           body: req.method === 'GET' || req.method === 'HEAD' ? undefined : body,
         });
-        via = 'tls-chrome';
+        via = 'impit-chrome';
       } catch (e) {
         console.log('[OTR-PROXY] tls transport failed:', e && e.message ? e.message : e);
         r = null;
