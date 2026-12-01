@@ -6310,6 +6310,17 @@ function h2ToFetchLike({ status, headersObj, setCookies, buf }) {
 // must pass through untouched); pages, form posts and API calls
 // go through Chrome's fingerprint, with the matching Chrome
 // user-agent so the request is consistently one browser.
+// UPDATE (2026-12-01, later): the fingerprint theory was then
+// disproven — the Render log showed the login POST going out
+// via=impit-chrome with complete cookies/fields and OTR still
+// answering loginFailed=true. The one remaining difference from
+// a real browser is the source network: Render's shared egress
+// ranges. So when QUOTAGUARDSTATIC_URL is set in the
+// environment, the impit client routes through that QuotaGuard
+// Static proxy, giving the window a fixed, dedicated egress IP
+// (50.17.160.202 / 52.86.18.14, us-east). The [OTR-PROXY] log
+// tags those requests via=impit-chrome+qg so the route is
+// provable from the log alone.
 let otrTlsInit = null;
 let otrTlsClient = null;
 async function getOtrTls() {
@@ -6319,7 +6330,11 @@ async function getOtrTls() {
       const raw = await import('impit');
       const Impit = raw.Impit || (raw.default && raw.default.Impit);
       if (typeof Impit !== 'function') throw new Error('impit: no Impit export');
-      otrTlsClient = new Impit({ browser: 'chrome' });
+      const impitOpts = { browser: 'chrome' };
+      const qgProxy = (process.env.QUOTAGUARDSTATIC_URL || '').trim();
+      if (qgProxy) impitOpts.proxyUrl = qgProxy;
+      otrTlsClient = new Impit(impitOpts);
+      console.log('[OTR-PROXY] tls client ready, egress=' + (qgProxy ? 'quotaguard-static' : 'direct'));
       return otrTlsClient;
     })();
     otrTlsInit.catch(() => { otrTlsInit = null; });
@@ -6405,7 +6420,7 @@ app.use('/otr-proxy', async (req, res) => {
           headers,
           body: req.method === 'GET' || req.method === 'HEAD' ? undefined : body,
         });
-        via = 'impit-chrome';
+        via = (process.env.QUOTAGUARDSTATIC_URL || '').trim() ? 'impit-chrome+qg' : 'impit-chrome';
       } catch (e) {
         console.log('[OTR-PROXY] tls transport failed:', e && e.message ? e.message : e);
         r = null;
