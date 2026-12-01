@@ -6,6 +6,7 @@ import cors from 'cors';
 import multer from 'multer';
 import bcrypt from 'bcryptjs';
 import crypto from 'node:crypto';
+import http2 from 'node:http2';
 import zlib from 'node:zlib';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -5915,6 +5916,86 @@ async function readProxyBody(req) {
   return chunks.length ? Buffer.concat(chunks) : undefined;
 }
 
+// OTR's login accepts requests that arrive the way a browser sends
+// them (HTTP/2) but returns its generic "Login Failed!" for the same
+// credentials submitted over a plain HTTP/1.1 fetch — verified live
+// 2026-12-01: identical body, cookies and headers succeed from a
+// browser and fail through fetch. So the proxy talks to OTR over
+// HTTP/2 (with the old fetch as a fallback if h2 ever breaks).
+let otrH2Session = null;
+function getOtrH2Session() {
+  if (otrH2Session && !otrH2Session.closed && !otrH2Session.destroyed) return otrH2Session;
+  otrH2Session = http2.connect(OTR_PORTAL_ORIGIN);
+  otrH2Session.on('error', () => {
+    const s = otrH2Session;
+    otrH2Session = null;
+    try { s.close(); } catch {}
+  });
+  return otrH2Session;
+}
+
+function otrRequestH2({ method, path: p, headers, body }) {
+  return new Promise((resolve, reject) => {
+    let session;
+    try { session = getOtrH2Session(); } catch (e) { reject(e); return; }
+    const h2headers = { ':method': method, ':path': p, ':scheme': 'https', ':authority': 'portal.otrsolutions.com' };
+    for (const [k, v] of Object.entries(headers)) {
+      const lk = k.toLowerCase();
+      if (['connection', 'keep-alive', 'proxy-connection', 'transfer-encoding', 'upgrade', 'te', 'host', 'accept-encoding'].includes(lk)) continue;
+      h2headers[lk] = v;
+    }
+    h2headers['accept-encoding'] = 'gzip, deflate, br';
+    let req2;
+    try { req2 = session.request(h2headers); } catch (e) { reject(e); return; }
+    let status = 0;
+    let headersObj = {};
+    const setCookies = [];
+    const chunks = [];
+    req2.on('response', (h) => {
+      headersObj = h;
+      status = h[':status'] || 0;
+      const sc = h['set-cookie'];
+      if (Array.isArray(sc)) setCookies.push(...sc);
+      else if (sc) setCookies.push(sc);
+    });
+    req2.on('data', (c) => chunks.push(c));
+    req2.on('end', () => {
+      let buf = Buffer.concat(chunks);
+      const enc = String(headersObj['content-encoding'] || '').toLowerCase();
+      try {
+        if (enc === 'gzip') buf = zlib.gunzipSync(buf);
+        else if (enc === 'deflate') buf = zlib.inflateSync(buf);
+        else if (enc === 'br') buf = zlib.brotliDecompressSync(buf);
+      } catch {}
+      resolve({ status, headersObj, setCookies, buf });
+    });
+    req2.on('error', reject);
+    req2.setTimeout(60000, () => {
+      try { req2.close(http2.constants.NGHTTP2_CANCEL); } catch {}
+      reject(new Error('OTR h2 timeout'));
+    });
+    if (body && method !== 'GET' && method !== 'HEAD') req2.end(body);
+    else req2.end();
+  });
+}
+
+function h2ToFetchLike({ status, headersObj, setCookies, buf }) {
+  const map = new Map();
+  for (const [k, v] of Object.entries(headersObj)) {
+    if (k.startsWith(':') || k === 'set-cookie') continue;
+    map.set(k.toLowerCase(), Array.isArray(v) ? v.join(', ') : String(v));
+  }
+  return {
+    status,
+    headers: {
+      forEach: (cb) => map.forEach((v, k) => cb(v, k)),
+      get: (name) => (name.toLowerCase() === 'set-cookie' ? null : (map.get(name.toLowerCase()) ?? null)),
+      getSetCookie: () => setCookies,
+    },
+    arrayBuffer: async () => buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength),
+  };
+}
+
 app.use('/otr-proxy', async (req, res) => {
   const prefix = '/' + otrProxyToken;
   try {
@@ -5943,13 +6024,25 @@ app.use('/otr-proxy', async (req, res) => {
       .split(';')
       .map((s) => s.split('=')[0].trim())
       .filter(Boolean);
-    const r = await fetch(OTR_PORTAL_ORIGIN + sub + qs, {
-      method: req.method,
-      headers,
-      body: req.method === 'GET' || req.method === 'HEAD' ? undefined : body,
-      redirect: 'manual',
-      signal: AbortSignal.timeout(60000),
-    });
+    let r;
+    try {
+      r = h2ToFetchLike(
+        await otrRequestH2({
+          method: req.method,
+          path: sub + qs,
+          headers,
+          body: req.method === 'GET' || req.method === 'HEAD' ? undefined : body,
+        }),
+      );
+    } catch {
+      r = await fetch(OTR_PORTAL_ORIGIN + sub + qs, {
+        method: req.method,
+        headers,
+        body: req.method === 'GET' || req.method === 'HEAD' ? undefined : body,
+        redirect: 'manual',
+        signal: AbortSignal.timeout(60000),
+      });
+    }
     res.status(r.status);
     r.headers.forEach((v, k) => {
       const lk = k.toLowerCase();
