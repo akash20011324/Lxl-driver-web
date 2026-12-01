@@ -5961,7 +5961,21 @@ admin.get('/otr-api/broker-check', async (req, res) => {
     if (/not approved|declined|do not factor/i.test(message)) decision = 'not_approved';
     else if (/call office|office review|requires office|contact the office|contact our office/i.test(message)) decision = 'call_office';
     else if (/approved/i.test(message)) decision = 'approved';
-    res.json({ ok: true, decision, stage: otrApiStage(), message: message || 'OTR answered with no message.' });
+    if (otrApiStage()) {
+      // Test-system answers are TEST DATA (owner, 2026-12-01): stage
+      // said "Call Office" for Twin Cities Logistics (MC 157673)
+      // while OTR's real portal says Approved. Never hand the admin
+      // a stage verdict as if it were OTR's real decision — real
+      // broker decisions start with production access.
+      return res.json({
+        ok: true,
+        decision: 'test_only',
+        stage: true,
+        message: 'Broker Check is running on OTR’s test system right now, and its broker answers are test data — it can say “Call Office” for a broker OTR has really approved. Don’t judge a load by it. Real Broker Check starts when OTR grants production access; until then, check the broker in OTR’s portal.',
+        stageMessage: message || null,
+      });
+    }
+    res.json({ ok: true, decision, stage: false, message: message || 'OTR answered with no message.' });
   } catch (e) {
     res.status(e.status || 502).json({ ok: false, error: e.message || 'OTR broker check failed' });
   }
@@ -6150,7 +6164,10 @@ admin.post('/otr-api/invoices', async (req, res) => {
       const bd = await bc.json().catch(() => null);
       decisionMessage = (bd && bd.message) || '';
       decision = otrClassifyDecision(decisionMessage);
-      if (decision === 'not_approved')
+      // The Not Approved block applies only to OTR's REAL answer —
+      // on the stage test system the verdict is test data and must
+      // never block a real invoice (owner, 2026-12-01).
+      if (decision === 'not_approved' && !otrApiStage())
         return res.status(422).json({
           ok: false,
           error: 'OTR says this broker is Not Approved — the invoice was NOT sent. ' + decisionMessage,

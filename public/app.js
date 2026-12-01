@@ -5798,30 +5798,10 @@ async function viewFactoring(main) {
       (f.submittedAt ? '<span class="fx-when">' + fmtDateOnly(f.submittedAt) + '</span>' : '') +
       '</div>';
   }).join('');
-  // Paperwork packets (owner, 2026-11-24): loads that still need an
-  // invoice at OTR (not submitted, or only queued here) and have
-  // paperwork on file. One click downloads the load's rate con + BOL
-  // + delivery papers as a single PDF — the one file the admin then
-  // picks in OTR's Add Paperwork dialog, which can only read files
-  // from his own computer.
-  const PK_META = {
-    not_submitted: { label: 'Not submitted', pill: '' },
-    queued: { label: 'Queued', pill: 'gold' },
-  };
-  const pkList = (Array.isArray(factoring) ? factoring : []).filter((f) => PK_META[f.factoringStatus] && (f.hasRateCon || f.hasBol || f.hasPod));
-  const pkRows = pkList.map(f => {
-    const meta = PK_META[f.factoringStatus];
-    const docs = [f.hasRateCon ? 'Rate con' : null, f.hasBol ? 'BOL' : null, f.hasPod ? 'Delivery papers' : null].filter(Boolean).join(' · ');
-    return '<div class="fx-row">' +
-      '<span class="rc-ref">' + esc(f.reference) + '</span>' +
-      '<span class="rc-broker">' + esc(f.broker || '—') + '</span>' +
-      '<span class="rc-route">' + esc(fxPlace(f.pickupCity, f.pickupState)) + ' → ' + esc(fxPlace(f.deliveryCity, f.deliveryState)) + '</span>' +
-      '<span class="rc-rate">' + (f.rateCents != null ? fmtMoney(f.rateCents) : '—') + '</span>' +
-      '<span class="pill' + (meta.pill ? ' ' + meta.pill : '') + '">' + meta.label + '</span>' +
-      '<span class="fx-when">' + esc(docs) + '</span>' +
-      '<button type="button" class="btn btn-sm fx-packet-btn" data-fx-packet="' + f.loadId + '" data-fx-ref="' + esc(f.reference) + '">Download paperwork packet</button>' +
-      '</div>';
-  }).join('');
+  // Paperwork packets were REMOVED at the owner's direction on
+  // 2026-12-01: no download-then-upload anymore — the Create Invoice
+  // form attaches the rate con + delivery BOL directly from the
+  // portal. (The server's /packet endpoint stays, unused.)
   // OTR API card + Broker Check (owner, 2026-11-30): the API status
   // sits on top; Broker Check is its own option under Create Invoice.
   // Create Invoice itself stays the embedded OTR web app, unchanged.
@@ -5836,6 +5816,7 @@ async function viewFactoring(main) {
     '</div>';
   const fxBrokerCard = '<div class="card fx-card"><h2>Broker Check</h2>' +
     '<p class="small muted">Check a broker BEFORE you book — will OTR factor them? Start typing a broker name (your brokers pop up as you type) or type an MC number (or DOT, with “DOT” in front of the number).</p>' +
+    (otrApiStatus && otrApiStatus.stage ? '<p class="small" style="color:#F2B705">⚠ Right now this runs on OTR’s test system — its broker answers are test data, not real decisions. Real answers start with production access.</p>' : '') +
     '<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-start">' +
     '<div style="position:relative;flex:1;min-width:220px">' +
     '<input type="text" id="fxBrokerInput" autocomplete="off" placeholder="Broker name, MC or DOT number" style="width:100%">' +
@@ -5909,9 +5890,6 @@ async function viewFactoring(main) {
     fxApiCard +
     fxInvCard +
     fxBrokerCard +
-    (pkList.length ? '<div class="card fx-card"><h2>Paperwork packets — for new invoices</h2>' +
-    '<p class="small muted">For creating an invoice by hand on OTR’s own site: download a load’s packet — only the rate con and the delivery BOL in one PDF, nothing else. The form above already attaches these automatically.</p>' +
-    '<div class="fx-rows">' + pkRows + '</div></div>' : '') +
     '<div class="card fx-card"><h2>Factored invoices — synced from OTR</h2>' +
     (fxList.length ? '<div class="fx-rows">' + fxRows + '</div>' : '<p class="empty">No invoices yet — every invoice you submit at OTR lands here automatically with OTR’s live status.</p>') +
     '</div></div>';
@@ -5919,9 +5897,6 @@ async function viewFactoring(main) {
   // owner's direction on 2026-12-01: OTR never lets it sign in from
   // this server, and the direct API form above is the Create Invoice
   // path now. The server's /otr-proxy stays in place, unused.
-  main.querySelectorAll('[data-fx-packet]').forEach(b => b.addEventListener('click', () => {
-    downloadFileAction('/api/admin/factoring/' + b.dataset.fxPacket + '/packet', b.dataset.fxRef + '-paperwork.pdf');
-  }));
   // Create Invoice (API) wiring: prefill on load pick, MC check,
   // create + submit, then the ticked paperwork attaches automatically.
   const fxInvLoadSel = main.querySelector('#fxInvLoad');
@@ -6022,9 +5997,9 @@ async function viewFactoring(main) {
       box.innerHTML = '<p class="small muted">Checking with OTR…</p>';
       try {
         const r = await api('/api/admin/otr-api/broker-check?mc=' + encodeURIComponent(mc));
-        const label = { approved: '✓ Approved — OTR will factor this broker.', not_approved: '✕ Not Approved — do not send this invoice.', call_office: '☎ Call Office — OTR wants a call first.', no_decision: 'OTR returned no decision for this broker.', unknown: 'OTR answered without a clear decision.' }[r.decision] || 'OTR answered.';
-        const color = r.decision === 'approved' ? '#22c55e' : r.decision === 'not_approved' ? '#f87171' : r.decision === 'call_office' ? '#F2B705' : '';
-        box.innerHTML = '<p class="small" style="font-weight:700' + (color ? ';color:' + color : '') + '">' + esc(label) + (r.stage ? ' <span class="muted" style="font-weight:400">(stage test system)</span>' : '') + '</p>' + (r.message ? '<p class="small muted">' + esc(r.message) + '</p>' : '');
+        const label = { approved: '✓ Approved — OTR will factor this broker.', not_approved: '✕ Not Approved — do not send this invoice.', call_office: '☎ Call Office — OTR wants a call first.', no_decision: 'OTR returned no decision for this broker.', test_only: '⚠ No real answer yet — do not judge this broker by the test system.', unknown: 'OTR answered without a clear decision.' }[r.decision] || 'OTR answered.';
+        const color = r.decision === 'approved' ? '#22c55e' : r.decision === 'not_approved' ? '#f87171' : r.decision === 'call_office' ? '#F2B705' : r.decision === 'test_only' ? '#F2B705' : '';
+        box.innerHTML = '<p class="small" style="font-weight:700' + (color ? ';color:' + color : '') + '">' + esc(label) + (r.stage && r.decision !== 'test_only' ? ' <span class="muted" style="font-weight:400">(stage test system)</span>' : '') + '</p>' + (r.message ? '<p class="small muted">' + esc(r.message) + '</p>' : '');
       } catch (e) {
         box.innerHTML = '<p class="small" style="color:#f87171">' + esc(e.message || 'Broker check failed') + '</p>';
       }
@@ -6117,7 +6092,9 @@ async function viewFactoring(main) {
         '<div style="border-radius:14px;padding:16px 18px;margin:6px 0 4px;background:' + bg + '">' +
         '<div style="font-size:25px;font-weight:800;letter-spacing:.02em;color:' + color + '">' + big + '</div>' +
         (sub ? '<div class="small" style="margin-top:3px">' + sub + '</div>' : '') + '</div>';
-      if (r.decision === 'approved') {
+      if (r.decision === 'test_only') {
+        box.innerHTML = verdictBanner('#F2B705', 'rgba(242,183,5,.13)', '⚠ No real answer yet', 'Broker Check is running on OTR’s test system. Its answers are test data — do NOT judge a load by them.') + (r.message ? '<p class="small muted">' + esc(r.message) + '</p>' : '');
+      } else if (r.decision === 'approved') {
         box.innerHTML = verdictBanner('#22c55e', 'rgba(34,197,94,.13)', '✓ Approved', 'OTR will factor this broker.' + (r.stage ? ' Shown from OTR\'s stage test system — the live answer lands with production access.' : '')) + (r.message ? '<p class="small muted">' + esc(r.message) + '</p>' : '');
       } else if (r.decision === 'not_approved') {
         box.innerHTML = verdictBanner('#f87171', 'rgba(248,113,113,.13)', '✕ Not Approved', 'Do NOT book this broker expecting OTR to factor it.' + (r.stage ? ' Shown from OTR\'s stage test system.' : '')) + (r.message ? '<p class="small muted">' + esc(r.message) + '</p>' : '');
