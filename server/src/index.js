@@ -6002,8 +6002,18 @@ function ensureOtrInvoiceSchema() {
   try {
     const cols = db.prepare('PRAGMA table_info(loads)').all().map((c) => c.name);
     if (!cols.includes('otrInvoiceId')) db.exec('ALTER TABLE loads ADD COLUMN otrInvoiceId TEXT');
+    if (!cols.includes('otrPaymentMethod')) db.exec('ALTER TABLE loads ADD COLUMN otrPaymentMethod TEXT');
   } catch { /* loads table not ready yet */ }
 }
+
+// Payment method (owner, 2026-12-01): the form offers how the owner
+// wants this invoice paid — ACH, Wire, BOLT (instant) or Check. OTR's
+// Create Invoice API has NO payment-method field (verified against
+// docs.otrsolutions.com/reference/create-invoice, 2026-12-01): OTR
+// pays per the carrier's account funding setup. The choice is kept
+// on the load as the portal's own record and is never sent to OTR
+// as an invented field.
+const OTR_PAYMENT_METHODS = ['ACH', 'Wire', 'BOLT', 'Check'];
 ensureOtrInvoiceSchema();
 
 async function otrApiSend(method, path, jsonBody) {
@@ -6076,6 +6086,7 @@ admin.get('/otr-api/load-prefill/:loadId', (req, res) => {
     reference: load.reference,
     factoringStatus: load.factoringStatus || 'not_submitted',
     otrInvoiceId: load.otrInvoiceId || null,
+    paymentMethod: OTR_PAYMENT_METHODS.includes(load.otrPaymentMethod) ? load.otrPaymentMethod : 'ACH',
     broker: rc ? (rc.broker ?? null) : null,
     invoiceNo: digits,
     poNumber: digits,
@@ -6107,6 +6118,7 @@ admin.post('/otr-api/invoices', async (req, res) => {
     return err(res, 409, 'This load already has an OTR invoice (status: ' + (load.factoringStatus || 'not_submitted') + ').');
   const brokerMc = String(b.brokerMc || '').replace(/\D/g, '');
   if (brokerMc.length < 4 || brokerMc.length > 10) return err(res, 400, 'Enter the broker’s MC number (4–10 digits).');
+  const paymentMethod = OTR_PAYMENT_METHODS.includes(b.paymentMethod) ? b.paymentMethod : 'ACH';
   const invoiceNo = String(b.invoiceNo || '').trim();
   const poNumber = String(b.poNumber || '').trim();
   if (!invoiceNo || !poNumber) return err(res, 400, 'Invoice number and PO number are both required by OTR.');
@@ -6162,7 +6174,7 @@ admin.post('/otr-api/invoices', async (req, res) => {
       const msg = (data && (data.Message || data.message)) || 'OTR refused the invoice (' + r.status + ')';
       return res.status(502).json({ ok: false, error: msg, decision, stage: otrApiStage() });
     }
-    db.prepare('UPDATE loads SET otrInvoiceId = ? WHERE id = ?').run(String(data.invoiceId), load.id);
+    db.prepare('UPDATE loads SET otrInvoiceId = ?, otrPaymentMethod = ? WHERE id = ?').run(String(data.invoiceId), paymentMethod, load.id);
     const updated = applyFactoringStatus(load, 'submitted', 'Inv ' + invoiceNo);
     notifyAdmins(
       'factoring',
@@ -6172,6 +6184,8 @@ admin.post('/otr-api/invoices', async (req, res) => {
         (Math.round(amount * 100) / 100).toLocaleString('en-US', { minimumFractionDigits: 2 }) +
         ' — OTR invoice #' +
         data.invoiceId +
+        ' · pay by ' +
+        paymentMethod +
         (otrApiStage() ? ' (stage test system)' : ''),
       'ratecons',
       load.id,
@@ -6180,6 +6194,7 @@ admin.post('/otr-api/invoices', async (req, res) => {
       ok: true,
       invoiceId: data.invoiceId,
       invoiceNo: data.invoiceNo || invoiceNo,
+      paymentMethod,
       brokerName: data.brokerName || null,
       decision,
       decisionMessage,

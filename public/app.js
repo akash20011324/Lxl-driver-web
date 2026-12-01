@@ -5863,7 +5863,10 @@ async function viewFactoring(main) {
         fxInvField('fxInvNo', 'Invoice number *', 'text', '') +
         fxInvField('fxInvPo', 'PO number *', 'text', '') +
         fxInvField('fxInvAmount', 'Amount (USD) *', 'text', '') +
+        '<div style="flex:1;min-width:140px"><label class="small muted" for="fxInvPay">Payment method</label>' +
+        '<select id="fxInvPay" style="width:100%"><option value="ACH">ACH</option><option value="Wire">Wire</option><option value="BOLT">BOLT — instant</option><option value="Check">Check</option></select></div>' +
         '</div>' +
+        '<p class="small muted">Payment method is saved on the load as your choice — OTR itself pays per your OTR account funding setup (its invoice system takes no payment method per invoice).</p>' +
         '<div style="display:flex;gap:10px;flex-wrap:wrap">' +
         fxInvField('fxInvDate', 'Invoice date *', 'date', '') +
         fxInvField('fxInvShip', 'Ship / pickup date', 'date', '') +
@@ -5981,6 +5984,7 @@ async function viewFactoring(main) {
         fxInvSet('fxInvToCity', p.toCity);
         fxInvSet('fxInvToState', p.toState);
         fxInvSet('fxInvToZip', p.toZip);
+        fxInvSet('fxInvPay', p.paymentMethod || 'ACH');
         fxInvSet('fxInvMc', '');
         form.hidden = false;
       } catch (e) {
@@ -6020,6 +6024,7 @@ async function viewFactoring(main) {
         toCity: get('fxInvToCity'),
         toState: get('fxInvToState'),
         toZip: get('fxInvToZip'),
+        paymentMethod: get('fxInvPay'),
       };
       btn.disabled = true;
       result.innerHTML = '<p class="small muted">Sending to OTR…</p>';
@@ -6027,7 +6032,7 @@ async function viewFactoring(main) {
         const r = await api('/api/admin/otr-api/invoices', { method: 'POST', body: JSON.stringify(body) });
         let html = '<div style="border-radius:14px;padding:16px 18px;background:rgba(34,197,94,.13)">' +
           '<div style="font-size:20px;font-weight:800;color:#22c55e">✓ Invoice created at OTR</div>' +
-          '<div class="small" style="margin-top:3px">' + esc(r.brokerName || '') + ' · Invoice ' + esc(r.invoiceNo) + ' · OTR invoice #' + esc(String(r.invoiceId)) + ' — now Pending at OTR' + (r.stage ? ' (stage test system — no real money moves there)' : '') + '.</div></div>';
+          '<div class="small" style="margin-top:3px">' + esc(r.brokerName || '') + ' · Invoice ' + esc(r.invoiceNo) + ' · OTR invoice #' + esc(String(r.invoiceId)) + ' — now Pending at OTR' + (r.paymentMethod ? ' · pay by ' + esc(r.paymentMethod) + ' (saved on the load)' : '') + (r.stage ? ' (stage test system — no real money moves there)' : '') + '.</div></div>';
         const attach = [];
         if (fxInvPrefill && fxInvPrefill.rateCon) attach.push({ kind: 'rc', label: 'Send rate confirmation', name: fxInvPrefill.rateCon.name });
         ((fxInvPrefill && fxInvPrefill.deliveryBols) || []).forEach(b => attach.push({ kind: 'document', documentId: b.documentId, label: 'Send delivery BOL', name: b.name }));
