@@ -6291,6 +6291,80 @@ function h2ToFetchLike({ status, headersObj, setCookies, buf }) {
   };
 }
 
+// --- OTR proxy Chrome-fingerprint transport (2026-12-01) ----------
+// OTR refuses the window's sign-in when the request arrives with
+// this server's own TLS/HTTP2 fingerprint (Node), even after the
+// headers, cookies and protocol were all made to match a browser
+// (see the [OTR-PROXY] trace work above). Real browsers sign in
+// fine — including the factoring sync's browser, from a
+// datacenter — so the tell is the connection fingerprint itself.
+// node-tls-client (bogdanfinn tls-client) reproduces a real
+// Chrome profile's TLS + HTTP/2 fingerprints. It loads lazily and
+// dynamically: if it is missing or fails anywhere, the proxy
+// silently keeps the old h2/fetch chain, so this can never take
+// the portal down. Static assets and multipart uploads keep the
+// old transport (assets load fine today, and tls-client's
+// string body would corrupt binary uploads); pages, form posts
+// and API calls go through Chrome's fingerprint, with a matching
+// Chrome user-agent so the request is consistently one browser.
+let otrTlsInit = null;
+let otrTlsMod = null;
+async function getOtrTls() {
+  if (otrTlsMod) return otrTlsMod;
+  if (!otrTlsInit) {
+    otrTlsInit = (async () => {
+      const mod = await import('node-tls-client');
+      await mod.initTLS();
+      otrTlsMod = mod;
+      return mod;
+    })();
+    otrTlsInit.catch(() => { otrTlsInit = null; });
+  }
+  return otrTlsInit;
+}
+const OTR_TLS_STATIC = /\.(?:js|mjs|css|png|jpe?g|gif|svg|ico|webp|avif|woff2?|ttf|otf|map|mp4|webm)$/i;
+async function otrRequestTls({ method, url, headers, body }) {
+  const mod = await getOtrTls();
+  const fn0 = String(method || 'GET').toLowerCase();
+  const h = { ...headers };
+  h['user-agent'] =
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Safari/537.36';
+  h['sec-ch-ua'] = '"Chromium";v="154", "Google Chrome";v="154", "Not?A_Brand";v="99"';
+  h['sec-ch-ua-mobile'] = '?0';
+  h['sec-ch-ua-platform'] = '"Windows"';
+  delete h['accept-encoding'];
+  const session = new mod.Session({ clientIdentifier: mod.ClientIdentifier.chrome_154, timeout: 60000 });
+  try {
+    const fn = session[fn0];
+    if (typeof fn !== 'function') throw new Error('tls-client: no method ' + fn0);
+    const resp = await fn.call(session, url, {
+      headers: h,
+      body: body && fn0 !== 'get' && fn0 !== 'head' ? body.toString('utf8') : undefined,
+      followRedirects: false,
+    });
+    const buf = Buffer.from(await resp.text(), 'utf8');
+    const setCookies = [];
+    const map = new Map();
+    for (const [k, v] of Object.entries(resp.headers || {})) {
+      const lk = k.toLowerCase();
+      const vals = Array.isArray(v) ? v.map(String) : [String(v)];
+      if (lk === 'set-cookie') { setCookies.push(...vals); continue; }
+      map.set(lk, vals.join(', '));
+    }
+    return {
+      status: resp.status,
+      headers: {
+        forEach: (cb) => map.forEach((v, k) => cb(v, k)),
+        get: (name) => (name.toLowerCase() === 'set-cookie' ? null : (map.get(name.toLowerCase()) ?? null)),
+        getSetCookie: () => setCookies,
+      },
+      arrayBuffer: async () => buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength),
+    };
+  } finally {
+    try { await session.close(); } catch {}
+  }
+}
+
 app.use('/otr-proxy', async (req, res) => {
   const prefix = '/' + otrProxyToken;
   try {
@@ -6319,24 +6393,41 @@ app.use('/otr-proxy', async (req, res) => {
       .split(';')
       .map((s) => s.split('=')[0].trim())
       .filter(Boolean);
-    let r;
-    try {
-      r = h2ToFetchLike(
-        await otrRequestH2({
+    let r = null;
+    let via = 'fetch';
+    const tlsOk = !OTR_TLS_STATIC.test(sub) && !/multipart\/form-data/i.test(headers['content-type'] || '');
+    if (tlsOk) {
+      try {
+        r = await otrRequestTls({
           method: req.method,
-          path: sub + qs,
+          url: OTR_PORTAL_ORIGIN + sub + qs,
           headers,
           body: req.method === 'GET' || req.method === 'HEAD' ? undefined : body,
-        }),
-      );
-    } catch {
-      r = await fetch(OTR_PORTAL_ORIGIN + sub + qs, {
-        method: req.method,
-        headers,
-        body: req.method === 'GET' || req.method === 'HEAD' ? undefined : body,
-        redirect: 'manual',
-        signal: AbortSignal.timeout(60000),
-      });
+        });
+        via = 'tls-chrome';
+      } catch { r = null; }
+    }
+    if (!r) {
+      try {
+        r = h2ToFetchLike(
+          await otrRequestH2({
+            method: req.method,
+            path: sub + qs,
+            headers,
+            body: req.method === 'GET' || req.method === 'HEAD' ? undefined : body,
+          }),
+        );
+        via = 'h2';
+      } catch {
+        r = await fetch(OTR_PORTAL_ORIGIN + sub + qs, {
+          method: req.method,
+          headers,
+          body: req.method === 'GET' || req.method === 'HEAD' ? undefined : body,
+          redirect: 'manual',
+          signal: AbortSignal.timeout(60000),
+        });
+        via = 'fetch';
+      }
     }
     res.status(r.status);
     r.headers.forEach((v, k) => {
@@ -6405,6 +6496,7 @@ app.use('/otr-proxy', async (req, res) => {
             .join(','),
         'offeredCookies=' + reqCookieNames.join(','),
         bodyInfo,
+        'via=' + via,
         'loginFailed=' + buf.toString('utf8').includes('Login Failed'),
       );
     }
