@@ -5863,7 +5863,7 @@ async function viewFactoring(main) {
         fxInvLoads.map(f => '<option value="' + f.loadId + '">' + esc(f.reference) + ' — ' + esc(f.broker || 'Unknown broker') + (f.rateCents != null ? ' · ' + fmtMoney(f.rateCents) : '') + ' · ' + esc(fxPlace(f.pickupCity, f.pickupState)) + ' → ' + esc(fxPlace(f.deliveryCity, f.deliveryState)) + '</option>').join('') +
         '</select></div>' +
         '<div id="fxInvForm" hidden>' +
-        '<p class="mt"><strong id="fxInvBrokerName"></strong></p>' +
+        '<p class="mt" style="display:flex;justify-content:space-between;align-items:center;gap:12px"><strong id="fxInvBrokerName"></strong><button type="button" class="btn btn-ghost btn-sm" id="fxInvClose">Close</button></p>' +
         '<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end">' +
         fxInvField('fxInvMc', 'Broker MC number *', 'text', '') +
         '<button type="button" class="btn" id="fxInvMcCheck">Check broker</button>' +
@@ -5969,6 +5969,18 @@ async function viewFactoring(main) {
         }
       });
     }
+    // Close button (owner, 2026-12-01): collapses the form back to
+    // just the load picker — the pick resets, so picking the load
+    // again reopens a fresh form.
+    const fxInvCloseBtn = main.querySelector('#fxInvClose');
+    if (fxInvCloseBtn) fxInvCloseBtn.addEventListener('click', () => {
+      const f = main.querySelector('#fxInvForm');
+      if (f) f.hidden = true;
+      fxInvLoadSel.value = '';
+      fxInvPrefill = null;
+      main.querySelector('#fxInvResult').innerHTML = '';
+      if (fxInvDocsBox) fxInvDocsBox.innerHTML = '<p class="small muted">Pick a load first.</p>';
+    });
     fxInvLoadSel.addEventListener('change', async () => {
       const form = main.querySelector('#fxInvForm');
       const result = main.querySelector('#fxInvResult');
