@@ -2771,6 +2771,75 @@ admin.post('/trucks/:id/odometer', (req, res) => {
 // weekly bill counts as fuel.
 const MAINT_DUE_SOON_MI = 1000;
 
+
+// Trailer (reefer) maintenance (owner, 2026-11-30): the Maintenance
+// page gains a Trailers section next to Trucks. Trailer services count
+// down in reefer HOURS (typed in by dispatch until the Thermo King /
+// Carrier telematics hookup feeds them automatically); truck services
+// count in miles. The base schema ties every maintenance item and log
+// row to a truck, so older databases are rebuilt once here: truckId
+// becomes nullable and the trailer columns are added. The PRAGMA
+// checks make later boots skip straight past.
+function ensureTrailerMaintSchema() {
+  try {
+    const cols = db.prepare('PRAGMA table_info(maintenance_items)').all();
+    if (!cols.length) return;
+    const truckCol = cols.find((c) => c.name === 'truckId');
+    if ((truckCol && truckCol.notnull === 1) || !cols.some((c) => c.name === 'trailerId')) {
+      db.exec('PRAGMA foreign_keys = OFF');
+      try {
+        db.exec('BEGIN');
+        db.exec(`CREATE TABLE maintenance_items_new (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          truckId INTEGER REFERENCES trucks(id),
+          trailerId INTEGER REFERENCES trailers(id),
+          name TEXT NOT NULL,
+          intervalMi INTEGER,
+          intervalHrs REAL,
+          lastDoneMi INTEGER,
+          lastDoneHrs REAL,
+          lastDoneAt TEXT,
+          alertLevel TEXT NOT NULL DEFAULT 'none',
+          createdAt TEXT NOT NULL
+        )`);
+        db.exec(`INSERT INTO maintenance_items_new (id, truckId, name, intervalMi, lastDoneMi, lastDoneAt, alertLevel, createdAt)
+          SELECT id, truckId, name, intervalMi, lastDoneMi, lastDoneAt, alertLevel, createdAt FROM maintenance_items`);
+        db.exec('DROP TABLE maintenance_items');
+        db.exec('ALTER TABLE maintenance_items_new RENAME TO maintenance_items');
+        db.exec(`CREATE TABLE maintenance_log_new (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          itemId INTEGER REFERENCES maintenance_items(id),
+          truckId INTEGER,
+          trailerId INTEGER,
+          itemName TEXT NOT NULL,
+          doneAt TEXT NOT NULL,
+          doneMi INTEGER,
+          doneHrs REAL,
+          costCents INTEGER,
+          shop TEXT,
+          note TEXT,
+          fileId INTEGER REFERENCES files(id),
+          createdAt TEXT NOT NULL
+        )`);
+        db.exec(`INSERT INTO maintenance_log_new (id, itemId, truckId, itemName, doneAt, doneMi, costCents, shop, note, fileId, createdAt)
+          SELECT id, itemId, truckId, itemName, doneAt, doneMi, costCents, shop, note, fileId, createdAt FROM maintenance_log`);
+        db.exec('DROP TABLE maintenance_log');
+        db.exec('ALTER TABLE maintenance_log_new RENAME TO maintenance_log');
+        db.exec('COMMIT');
+      } catch (e) {
+        try { db.exec('ROLLBACK'); } catch { /* nothing to roll back */ }
+        throw e;
+      } finally {
+        db.exec('PRAGMA foreign_keys = ON');
+      }
+    }
+    const tCols = db.prepare('PRAGMA table_info(trailers)').all();
+    if (tCols.length && !tCols.some((c) => c.name === 'reeferHours')) db.exec('ALTER TABLE trailers ADD COLUMN reeferHours REAL');
+    if (tCols.length && !tCols.some((c) => c.name === 'reeferHoursAt')) db.exec('ALTER TABLE trailers ADD COLUMN reeferHoursAt TEXT');
+  } catch (e) { console.error('trailer maintenance schema failed', e); }
+}
+ensureTrailerMaintSchema();
+
 function maintComputed(item, truck) {
   const currentMi = truck && truck.odometerMi !== null && truck.odometerMi !== undefined ? truck.odometerMi : null;
   if (item.lastDoneMi === null || item.lastDoneMi === undefined || currentMi === null)
@@ -2787,6 +2856,44 @@ function serializeMaintItem(item, truck) {
     lastDoneMi: item.lastDoneMi ?? null, lastDoneAt: item.lastDoneAt ?? null,
     ...maintComputed(item, truck),
   };
+}
+
+
+const MAINT_DUE_SOON_HRS = 50;
+
+function maintComputedHrs(item, trailer) {
+  const currentHrs = trailer && trailer.reeferHours !== null && trailer.reeferHours !== undefined ? Number(trailer.reeferHours) : null;
+  if (item.lastDoneHrs === null || item.lastDoneHrs === undefined || currentHrs === null || !item.intervalHrs)
+    return { currentHrs, usedHrs: null, remainingHrs: null, status: 'unset', pct: 0 };
+  const usedHrs = Math.max(0, currentHrs - Number(item.lastDoneHrs));
+  const remainingHrs = Number(item.intervalHrs) - usedHrs;
+  const status = remainingHrs <= 0 ? 'overdue' : remainingHrs <= MAINT_DUE_SOON_HRS ? 'soon' : 'ok';
+  return { currentHrs, usedHrs, remainingHrs, status, pct: Math.min(100, Math.round((usedHrs / Number(item.intervalHrs)) * 100)) };
+}
+
+function serializeTrailerMaintItem(item, trailer) {
+  return {
+    id: item.id, trailerId: item.trailerId, name: item.name, intervalHrs: item.intervalHrs,
+    lastDoneHrs: item.lastDoneHrs ?? null, lastDoneAt: item.lastDoneAt ?? null,
+    ...maintComputedHrs(item, trailer),
+  };
+}
+
+function checkTrailerMaintAlerts(trailerId) {
+  const trailer = db.prepare('SELECT * FROM trailers WHERE id = ?').get(trailerId);
+  if (!trailer) return;
+  for (const item of db.prepare('SELECT * FROM maintenance_items WHERE trailerId = ?').all(trailerId)) {
+    const c = maintComputedHrs(item, trailer);
+    if (c.status === 'soon' && item.alertLevel === 'none') {
+      notifyAdmins('maintenance', 'Maintenance due soon',
+        `Trailer ${trailer.unitNumber} — ${item.name} is due in ${c.remainingHrs.toLocaleString('en-US')} hrs (at ${c.currentHrs.toLocaleString('en-US')} reefer hrs).`, 'maintenance', item.id);
+      db.prepare("UPDATE maintenance_items SET alertLevel = 'soon' WHERE id = ?").run(item.id);
+    } else if (c.status === 'overdue' && item.alertLevel !== 'overdue') {
+      notifyAdmins('maintenance', 'Maintenance OVERDUE',
+        `Trailer ${trailer.unitNumber} — ${item.name} is ${Math.abs(c.remainingHrs).toLocaleString('en-US')} hrs overdue (at ${c.currentHrs.toLocaleString('en-US')} reefer hrs).`, 'maintenance', item.id);
+      db.prepare("UPDATE maintenance_items SET alertLevel = 'overdue' WHERE id = ?").run(item.id);
+    }
+  }
 }
 
 function ensureDefaultMaintItems(truckId) {
@@ -2824,13 +2931,16 @@ function checkMaintAlerts(truckId) {
 admin.get('/maintenance', (_req, res) => {
   const trucks = db.prepare('SELECT * FROM trucks ORDER BY unitNumber').all();
   for (const t of trucks) ensureDefaultMaintItems(t.id);
+  const trailers = db.prepare('SELECT * FROM trailers ORDER BY unitNumber').all();
   const log = db.prepare(
-    `SELECT l.*, t.unitNumber AS truckUnit, f.id AS fid FROM maintenance_log l
-     LEFT JOIN trucks t ON t.id = l.truckId LEFT JOIN files f ON f.id = l.fileId
+    `SELECT l.*, t.unitNumber AS truckUnit, tr.unitNumber AS trailerUnit, f.id AS fid FROM maintenance_log l
+     LEFT JOIN trucks t ON t.id = l.truckId LEFT JOIN trailers tr ON tr.id = l.trailerId
+     LEFT JOIN files f ON f.id = l.fileId
      ORDER BY l.id DESC LIMIT 30`,
   ).all().map((l) => ({
-    id: l.id, truckId: l.truckId, truckUnit: l.truckUnit ?? null, itemName: l.itemName,
-    doneAt: l.doneAt, doneMi: l.doneMi ?? null, costCents: l.costCents ?? null,
+    id: l.id, truckId: l.truckId, truckUnit: l.truckUnit ?? null,
+    trailerId: l.trailerId ?? null, trailerUnit: l.trailerUnit ?? null, itemName: l.itemName,
+    doneAt: l.doneAt, doneMi: l.doneMi ?? null, doneHrs: l.doneHrs ?? null, costCents: l.costCents ?? null,
     shop: l.shop ?? null, note: l.note ?? null, url: l.fileId ? `/files/${l.fileId}` : null,
   }));
   res.json({
@@ -2841,12 +2951,31 @@ admin.get('/maintenance', (_req, res) => {
       items: db.prepare('SELECT * FROM maintenance_items WHERE truckId = ? ORDER BY intervalMi').all(t.id)
         .map((it) => serializeMaintItem(it, t)),
     })),
+    trailers: trailers.map((tr) => ({
+      id: tr.id, unitNumber: tr.unitNumber,
+      desc: [tr.year, tr.kind, tr.make, tr.model].filter(Boolean).join(' ') || null,
+      reeferHours: tr.reeferHours ?? null, reeferHoursAt: tr.reeferHoursAt ?? null,
+      items: db.prepare('SELECT * FROM maintenance_items WHERE trailerId = ? ORDER BY intervalHrs').all(tr.id)
+        .map((it) => serializeTrailerMaintItem(it, tr)),
+    })),
     log,
   });
 });
 
 admin.post('/maintenance/items', (req, res) => {
-  const { truckId, name, intervalMi, lastDoneMi } = req.body || {};
+  const { truckId, trailerId, name, intervalMi, lastDoneMi, intervalHrs, lastDoneHrs } = req.body || {};
+  if (trailerId !== undefined && trailerId !== null && trailerId !== '') {
+    const trailer = db.prepare('SELECT * FROM trailers WHERE id = ?').get(Number(trailerId));
+    if (!trailer) return err(res, 404, 'Trailer not found');
+    if (!name || !String(name).trim()) return err(res, 400, 'name is required');
+    const interval = Number(intervalHrs);
+    if (!Number.isFinite(interval) || interval <= 0) return err(res, 400, 'intervalHrs must be a positive number of hours');
+    const hasLast = lastDoneHrs !== undefined && lastDoneHrs !== null && lastDoneHrs !== '';
+    const r = db.prepare('INSERT INTO maintenance_items (trailerId, name, intervalHrs, lastDoneHrs, lastDoneAt, createdAt) VALUES (?, ?, ?, ?, ?, ?)')
+      .run(trailer.id, String(name).trim(), interval,
+        hasLast ? Number(lastDoneHrs) : null, hasLast ? now() : null, now());
+    return res.status(201).json(serializeTrailerMaintItem(db.prepare('SELECT * FROM maintenance_items WHERE id = ?').get(r.lastInsertRowid), trailer));
+  }
   const truck = db.prepare('SELECT * FROM trucks WHERE id = ?').get(Number(truckId));
   if (!truck) return err(res, 404, 'Truck not found');
   if (!name || !String(name).trim()) return err(res, 400, 'name is required');
@@ -2862,7 +2991,7 @@ admin.post('/maintenance/items', (req, res) => {
 admin.patch('/maintenance/items/:id', (req, res) => {
   const item = db.prepare('SELECT * FROM maintenance_items WHERE id = ?').get(req.params.id);
   if (!item) return err(res, 404, 'Service not found');
-  const { name, intervalMi, lastDoneMi } = req.body || {};
+  const { name, intervalMi, lastDoneMi, intervalHrs, lastDoneHrs } = req.body || {};
   const updates = {};
   if (name !== undefined && String(name).trim()) updates.name = String(name).trim();
   if (intervalMi !== undefined) {
@@ -2878,10 +3007,27 @@ admin.patch('/maintenance/items/:id', (req, res) => {
     else if (updates.lastDoneMi === null)
       updates.lastDoneAt = null;
   }
+  if (intervalHrs !== undefined) {
+    const v = Number(intervalHrs);
+    if (!Number.isFinite(v) || v <= 0) return err(res, 400, 'intervalHrs must be a positive number of hours');
+    updates.intervalHrs = v;
+  }
+  if (lastDoneHrs !== undefined) {
+    updates.lastDoneHrs = lastDoneHrs === null || lastDoneHrs === '' ? null : Number(lastDoneHrs);
+    updates.alertLevel = 'none';
+    if (req.body.lastDoneAt !== undefined)
+      updates.lastDoneAt = req.body.lastDoneAt || null;
+    else if (updates.lastDoneHrs === null)
+      updates.lastDoneAt = null;
+  }
   const keys = Object.keys(updates);
   if (keys.length) {
     db.prepare(`UPDATE maintenance_items SET ${keys.map((k) => `${k} = ?`).join(', ')} WHERE id = ?`)
       .run(...keys.map((k) => updates[k]), item.id);
+  }
+  if (item.trailerId) {
+    const trailer = db.prepare('SELECT * FROM trailers WHERE id = ?').get(item.trailerId);
+    return res.json(serializeTrailerMaintItem(db.prepare('SELECT * FROM maintenance_items WHERE id = ?').get(item.id), trailer));
   }
   const truck = db.prepare('SELECT * FROM trucks WHERE id = ?').get(item.truckId);
   res.json(serializeMaintItem(db.prepare('SELECT * FROM maintenance_items WHERE id = ?').get(item.id), truck));
@@ -2897,6 +3043,27 @@ admin.delete('/maintenance/items/:id', (req, res) => {
 admin.post('/maintenance/items/:id/done', upload.single('file'), (req, res) => {
   const item = db.prepare('SELECT * FROM maintenance_items WHERE id = ?').get(req.params.id);
   if (!item) return err(res, 404, 'Service not found');
+  if (item.trailerId) {
+    const trailer = db.prepare('SELECT * FROM trailers WHERE id = ?').get(item.trailerId);
+    const costDollarsT = Number(req.body && req.body.cost);
+    const costCentsT = Number.isFinite(costDollarsT) && costDollarsT > 0 ? Math.round(costDollarsT * 100) : null;
+    const doneHrsBody = Number(req.body && req.body.doneHrs);
+    const doneHrs = Number.isFinite(doneHrsBody) && doneHrsBody > 0 ? doneHrsBody
+      : (trailer && trailer.reeferHours !== null && trailer.reeferHours !== undefined ? Number(trailer.reeferHours) : null);
+    const todayStrT = new Date().toISOString().slice(0, 10);
+    const fileIdT = req.file ? insertFileRow(req.file, 'maintenance_invoice', null, req.user.id) : null;
+    db.prepare('INSERT INTO maintenance_log (itemId, trailerId, itemName, doneAt, doneHrs, costCents, shop, note, fileId, createdAt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(item.id, item.trailerId, item.name, todayStrT, doneHrs, costCentsT,
+        (req.body && req.body.shop) || null, (req.body && req.body.note) || null, fileIdT, now());
+    db.prepare("UPDATE maintenance_items SET lastDoneHrs = ?, lastDoneAt = ?, alertLevel = 'none' WHERE id = ?")
+      .run(doneHrs, todayStrT, item.id);
+    if (costCentsT) {
+      db.prepare('INSERT INTO cash_entries (direction, date, category, amountCents, truckId, note, fileId, source, createdAt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
+        .run('out', todayStrT, 'Maintenance', costCentsT, null,
+          `${item.name} — Trailer ${trailer ? trailer.unitNumber : ''}${req.body && req.body.shop ? ' · ' + req.body.shop : ''}`, fileIdT, 'maintenance', now());
+    }
+    return res.json(serializeTrailerMaintItem(db.prepare('SELECT * FROM maintenance_items WHERE id = ?').get(item.id), trailer));
+  }
   const truck = db.prepare('SELECT * FROM trucks WHERE id = ?').get(item.truckId);
   const costDollars = Number(req.body && req.body.cost);
   const costCents = Number.isFinite(costDollars) && costDollars > 0 ? Math.round(costDollars * 100) : null;
@@ -2921,6 +3088,17 @@ admin.post('/maintenance/items/:id/done', upload.single('file'), (req, res) => {
 admin.post('/maintenance/items/:id/remind', (req, res) => {
   const item = db.prepare('SELECT * FROM maintenance_items WHERE id = ?').get(req.params.id);
   if (!item) return err(res, 404, 'Service not found');
+  if (item.trailerId) {
+    const trailer = db.prepare('SELECT * FROM trailers WHERE id = ?').get(item.trailerId);
+    if (!trailer || !trailer.driverId) return err(res, 400, 'No driver is assigned to that trailer');
+    const c = maintComputedHrs(item, trailer);
+    const when = c.remainingHrs === null ? 'due now'
+      : c.remainingHrs <= 0 ? `${Math.abs(c.remainingHrs).toLocaleString('en-US')} hrs OVERDUE`
+      : `due in ${c.remainingHrs.toLocaleString('en-US')} hrs`;
+    notifyDriver(db, trailer.driverId, 'maintenance', `${item.name} is needed`,
+      `Trailer ${trailer.unitNumber} — ${item.name} is ${when}.`).catch(() => {});
+    return res.json({ ok: true });
+  }
   const truck = db.prepare('SELECT * FROM trucks WHERE id = ?').get(item.truckId);
   if (!truck || !truck.driverId) return err(res, 400, 'No driver is assigned to that truck');
   const c = maintComputed(item, truck);
@@ -2930,6 +3108,20 @@ admin.post('/maintenance/items/:id/remind', (req, res) => {
   notifyDriver(db, truck.driverId, 'maintenance', `${item.name} is needed`,
     `Truck ${truck.unitNumber} — ${item.name} is ${when}.`).catch(() => {});
   res.json({ ok: true });
+});
+
+// Reefer hours for a trailer (owner, 2026-11-30): typed in by dispatch
+// from the reefer unit's own hour meter; the Thermo King / Carrier
+// telematics hookup will feed this same field automatically later.
+admin.post('/maintenance/trailers/:id/hours', (req, res) => {
+  const trailer = db.prepare('SELECT * FROM trailers WHERE id = ?').get(req.params.id);
+  if (!trailer) return err(res, 404, 'Trailer not found');
+  const hrs = Number(req.body && req.body.hours);
+  if (!Number.isFinite(hrs) || hrs < 0) return err(res, 400, 'Enter the reefer hours as a number');
+  db.prepare('UPDATE trailers SET reeferHours = ?, reeferHoursAt = ? WHERE id = ?').run(hrs, now(), trailer.id);
+  try { checkTrailerMaintAlerts(trailer.id); } catch (e) { console.error('trailer maintenance alerts failed', e); }
+  const fresh = db.prepare('SELECT * FROM trailers WHERE id = ?').get(trailer.id);
+  res.json({ ok: true, reeferHours: fresh.reeferHours, reeferHoursAt: fresh.reeferHoursAt });
 });
 
 // --- Cash Flow ---
@@ -5663,8 +5855,8 @@ admin.get('/otr-api/broker-check', async (req, res) => {
     const message = (data && data.message) || '';
     if (!r.ok) return res.status(502).json({ ok: false, error: message || 'OTR broker check failed (' + r.status + ')' });
     let decision = 'unknown';
-    if (/not approved/i.test(message)) decision = 'not_approved';
-    else if (/call office/i.test(message)) decision = 'call_office';
+    if (/not approved|declined|do not factor/i.test(message)) decision = 'not_approved';
+    else if (/call office|office review|requires office|contact the office|contact our office/i.test(message)) decision = 'call_office';
     else if (/approved/i.test(message)) decision = 'approved';
     res.json({ ok: true, decision, stage: otrApiStage(), message: message || 'OTR answered with no message.' });
   } catch (e) {

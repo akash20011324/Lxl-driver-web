@@ -3319,7 +3319,8 @@ async function viewDocuments(main) {
       const mine = allLoads.filter((l) => String(l.driverId) === String(d.id));
       const mineIds = new Set(mine.map((l) => l.id));
       const docCount = allDocs.filter((x) => x.loadId != null && mineIds.has(x.loadId)).length +
-        allDocs.filter((x) => x.loadId == null && x.kind === 'receipt' && String(x.driverId) === String(d.id)).length;
+        allDocs.filter((x) => x.loadId == null && String(x.driverId) === String(d.id) &&
+          (x.kind === 'receipt' || (x.kind === 'fuel_receipt' && x.category && x.category !== 'fuel'))).length;
       return folderCardHtml(d.id, d.name, folderUnitsSub(units, d.id),
         folderStatHtml('Loads', mine.length) + folderStatHtml('Documents', docCount));
     });
@@ -3368,8 +3369,13 @@ async function viewDocuments(main) {
   // showed papers grouped under a load — so they get their own
   // Expenses card below. FUEL receipts do NOT go in it (owner's
   // rule: expenses only); unattached fuel still counts in Trucks.
+  // The app files every receipt upload as kind 'fuel_receipt' and
+  // separates fuel from expenses by the category chip the driver
+  // picks (fuel / tolls / parking / repairs / other) — so expenses
+  // here = a non-fuel category, plus any 'receipt'-kind document.
   const expenseDocs = (Array.isArray(docs) ? docs : []).filter(d =>
-    d.loadId == null && d.kind === 'receipt' && String(d.driverId) === String(state.docsFolder));
+    d.loadId == null && String(d.driverId) === String(state.docsFolder) &&
+    (d.kind === 'receipt' || (d.kind === 'fuel_receipt' && d.category && d.category !== 'fuel')));
   const docById = new Map(docList.map(d => [d.id, d]));
   for (const d of expenseDocs) docById.set(d.id, d);
   const selected = new Set();
@@ -3420,7 +3426,7 @@ async function viewDocuments(main) {
   const expenseHtml =
     '<div class="card doc-expenses"><div class="doc-load-head"><div>' +
     '<div class="doc-load-ref">Expenses — no load</div>' +
-    '<div class="muted">Expense receipts ' + esc(folderDriverName) + ' uploaded from the app with no load assigned. Fuel receipts are not kept here.</div>' +
+    '<div class="muted">Expense receipts (tolls, parking, repairs, other) ' + esc(folderDriverName) + ' uploaded from the app with no load assigned. Fuel receipts are not kept here.</div>' +
     '</div></div>' +
     '<div class="doc-btns"><button class="doc-btn" data-doc-btn="expenses:receipt">Expense Receipts (' + expenseDocs.length + ')</button></div>' +
     '<div class="doc-panel" data-doc-panel="expenses:receipt" hidden>' +
@@ -3951,12 +3957,39 @@ async function viewMaintenance(main) {
   ensureMaintenanceBgLayer();
   const data = await api('/api/admin/maintenance');
   const trucks = (data && data.trucks) || [];
+  const trailers = (data && data.trailers) || [];
   const log = (data && data.log) || [];
   const fmtMi = (n) => (n === null || n === undefined ? '—' : Number(n).toLocaleString('en-US'));
+  const fmtHrs = (n) => (n === null || n === undefined ? '—' : Number(n).toLocaleString('en-US', { maximumFractionDigits: 1 }));
   const statusPill = (s) => s === 'overdue' ? '<span class="pill red">Overdue</span>'
     : s === 'soon' ? '<span class="pill gold">Due soon</span>'
     : s === 'unset' ? '<span class="pill">Not set</span>' : '<span class="pill green">OK</span>';
   const barColor = (s) => s === 'overdue' ? '#DC2626' : s === 'soon' ? '#F2B705' : '#16A34A';
+  const doneForm = (it, restartNote) =>
+    '<form class="maint-done-form hidden" data-doneform="' + it.id + '">' +
+    '<div class="form-grid">' +
+    '<label>Cost $ <input name="cost" type="number" min="0" step="0.01" placeholder="0.00"></label>' +
+    '<label>Shop <input name="shop" placeholder="Shop name"></label>' +
+    '<label>Note <input name="note" placeholder="Optional"></label>' +
+    '<label>Invoice <input name="file" type="file" accept="image/*,.pdf"></label>' +
+    '</div>' +
+    '<div class="form-actions"><button class="btn btn-sm" type="submit">Save — service done</button> ' +
+    '<button class="btn-ghost btn-sm" type="button" data-donecancel="' + it.id + '">Cancel</button></div>' +
+    '<p class="small muted">' + restartNote + '</p></form>';
+  const lastForm = (it, kind) =>
+    '<form class="maint-done-form hidden" data-lastform="' + it.id + '" data-kind="' + kind + '">' +
+    '<div class="form-grid">' +
+    '<label>Last done at (' + (kind === 'hrs' ? 'hours' : 'miles') + ') <input name="lastDoneVal" type="number" min="0" step="any" required placeholder="' + (kind === 'hrs' ? 'e.g. 11800' : 'e.g. 543400') + '"></label>' +
+    '<label>Date (optional) <input name="lastDoneDate" type="date"></label>' +
+    '</div>' +
+    '<div class="form-actions"><button class="btn btn-sm" type="submit">Save</button> ' +
+    '<button class="btn-ghost btn-sm" type="button" data-lastcancel="' + it.id + '">Cancel</button></div></form>';
+  const itemActions = (it) =>
+    '<div class="maint-actions">' +
+    '<button class="btn btn-sm" data-done="' + it.id + '">Mark done</button> ' +
+    '<button class="btn-ghost btn-sm" data-setlast="' + it.id + '">Set last done</button> ' +
+    '<button class="btn-ghost btn-sm" data-remind="' + it.id + '" data-name="' + esc(it.name) + '">Remind driver</button> ' +
+    '<button class="btn-ghost btn-sm" data-delitem="' + it.id + '" data-name="' + esc(it.name) + '">Delete</button></div>';
   const itemRow = (t, it) => {
     const left = it.status === 'unset' ? 'Set when it was last done to start tracking'
       : it.status === 'overdue' ? Math.abs(it.remainingMi).toLocaleString('en-US') + ' mi OVERDUE'
@@ -3968,47 +4001,83 @@ async function viewMaintenance(main) {
       '<div class="maint-meta">Every ' + fmtMi(it.intervalMi) + ' mi' +
       (it.lastDoneMi !== null && it.lastDoneMi !== undefined ? ' · Last done at ' + fmtMi(it.lastDoneMi) + ' mi' + (it.lastDoneAt ? ' · ' + esc(String(it.lastDoneAt).slice(0, 10)) : '') : ' · Last done not recorded') +
       (it.drivenMi !== null && it.drivenMi !== undefined ? ' · Driven since: ' + fmtMi(it.drivenMi) + ' mi' : '') + '</div>' +
-      '<div class="maint-actions">' +
-      '<button class="btn btn-sm" data-done="' + it.id + '">Mark done</button> ' +
-      '<button class="btn-ghost btn-sm" data-setlast="' + it.id + '">Set last done</button> ' +
-      '<button class="btn-ghost btn-sm" data-remind="' + it.id + '" data-name="' + esc(it.name) + '">Remind driver</button> ' +
-      '<button class="btn-ghost btn-sm" data-delitem="' + it.id + '" data-name="' + esc(it.name) + '">Delete</button></div>' +
-      '<form class="maint-done-form hidden" data-doneform="' + it.id + '">' +
-      '<div class="form-grid">' +
-      '<label>Cost $ <input name="cost" type="number" min="0" step="0.01" placeholder="0.00"></label>' +
-      '<label>Shop <input name="shop" placeholder="Shop name"></label>' +
-      '<label>Note <input name="note" placeholder="Optional"></label>' +
-      '<label>Invoice <input name="file" type="file" accept="image/*,.pdf"></label>' +
-      '</div>' +
-      '<div class="form-actions"><button class="btn btn-sm" type="submit">Save — service done</button> ' +
-      '<button class="btn-ghost btn-sm" type="button" data-donecancel="' + it.id + '">Cancel</button></div>' +
-      '<p class="small muted">Saving restarts the counter from the truck\'s current miles (' + fmtMi(t.odometerMi) + ') and adds the cost to Cash Flow.</p></form>' +
-      '<form class="maint-done-form hidden" data-lastform="' + it.id + '">' +
-      '<div class="form-grid">' +
-      '<label>Last done at (miles) <input name="lastDoneMi" type="number" min="0" step="any" required placeholder="e.g. 543400"></label>' +
-      '<label>Date (optional) <input name="lastDoneDate" type="date"></label>' +
-      '</div>' +
-      '<div class="form-actions"><button class="btn btn-sm" type="submit">Save</button> ' +
-      '<button class="btn-ghost btn-sm" type="button" data-lastcancel="' + it.id + '">Cancel</button></div></form>' +
+      itemActions(it) +
+      doneForm(it, 'Saving restarts the counter from the truck\'s current miles (' + fmtMi(t.odometerMi) + ') and adds the cost to Cash Flow.') +
+      lastForm(it, 'mi') +
+      '</div>';
+  };
+  const itemRowHrs = (tr, it) => {
+    const left = it.status === 'unset' ? 'Set when it was last done to start tracking'
+      : it.status === 'overdue' ? fmtHrs(Math.abs(it.remainingHrs)) + ' hrs OVERDUE'
+      : fmtHrs(it.remainingHrs) + ' hrs left';
+    return '<div class="maint-item">' +
+      '<div class="maint-item-top"><strong>' + esc(it.name) + '</strong>' + statusPill(it.status) +
+      '<span class="maint-left">' + left + '</span></div>' +
+      '<div class="maint-bar"><div class="maint-fill" style="width:' + (it.pct || 0) + '%;background:' + barColor(it.status) + '"></div></div>' +
+      '<div class="maint-meta">Every ' + fmtHrs(it.intervalHrs) + ' hrs' +
+      (it.lastDoneHrs !== null && it.lastDoneHrs !== undefined ? ' · Last done at ' + fmtHrs(it.lastDoneHrs) + ' hrs' + (it.lastDoneAt ? ' · ' + esc(String(it.lastDoneAt).slice(0, 10)) : '') : ' · Last done not recorded') +
+      (it.usedHrs !== null && it.usedHrs !== undefined ? ' · Run since: ' + fmtHrs(it.usedHrs) + ' hrs' : '') + '</div>' +
+      itemActions(it) +
+      doneForm(it, 'Saving restarts the counter from the trailer\'s current reefer hours (' + fmtHrs(tr.reeferHours) + ') and adds the cost to Cash Flow.') +
+      lastForm(it, 'hrs') +
       '</div>';
   };
   const truckPanel = (t) => '<section class="maint-panel">' +
     '<div class="maint-panel-head"><div><span class="maint-unit">' + esc(t.unitNumber) + '</span> ' +
     '<span class="muted">' + esc(t.desc || '') + '</span></div>' +
     '<div class="maint-odo">' + fmtMi(t.odometerMi) + ' <span>mi · live from TRC</span></div></div>' +
-    (t.items.length ? t.items.map((it) => itemRow(t, it)).join('') : '<p class="empty">No services tracked for this truck yet.</p>') +
-    '<form class="maint-add-form" data-additem="' + t.id + '">' +
-    '<input name="name" placeholder="New service — e.g. Drive Tires" required> ' +
-    '<input name="intervalMi" type="number" min="1" placeholder="Every … miles" required> ' +
-    '<button class="btn-ghost btn-sm" type="submit">+ Add service</button></form>' +
+    (t.items.length ? t.items.map((it) => itemRow(t, it)).join('') : '<p class="empty">No services tracked for this truck yet — tap + Add service above.</p>') +
     '</section>';
+  const trailerPanel = (tr) => '<section class="maint-panel">' +
+    '<div class="maint-panel-head"><div><span class="maint-unit">' + esc(tr.unitNumber) + '</span> ' +
+    '<span class="muted">' + esc(tr.desc || '') + '</span></div>' +
+    '<div class="maint-odo">' + fmtHrs(tr.reeferHours) + ' <span>hrs · reefer</span></div></div>' +
+    '<div style="display:flex;gap:8px;align-items:center;margin:2px 0 10px;flex-wrap:wrap">' +
+    '<button class="btn-ghost btn-sm" data-hours-open="' + tr.id + '">Update hours</button>' +
+    '<span class="small muted">' + (tr.reeferHoursAt
+      ? 'Hours last updated ' + esc(String(tr.reeferHoursAt).slice(0, 10)) + ' — type in the reefer\'s hour meter; Thermo King / Carrier sync will feed this automatically once connected.'
+      : 'Reefer hours not entered yet — tap Update hours and type in the reefer\'s hour meter.') + '</span></div>' +
+    '<form class="maint-done-form hidden" data-hoursform="' + tr.id + '">' +
+    '<div class="form-grid"><label>Reefer hours <input name="hours" type="number" min="0" step="any" required placeholder="e.g. 12480"></label></div>' +
+    '<div class="form-actions"><button class="btn btn-sm" type="submit">Save hours</button> ' +
+    '<button class="btn-ghost btn-sm" type="button" data-hours-cancel="' + tr.id + '">Cancel</button></div></form>' +
+    (tr.items.length ? tr.items.map((it) => itemRowHrs(tr, it)).join('') : '<p class="empty">No services tracked for this trailer yet — tap + Add service above.</p>') +
+    '</section>';
+  const unitOptions = (units, newLabel) => units.map((u) => '<option value="' + u.id + '">' + esc(u.unitNumber) + (u.desc ? ' — ' + esc(u.desc) : '') + '</option>').join('') +
+    '<option value="__new__">＋ Add new ' + newLabel + '…</option>';
+  const addSvcForm = (kind) => {
+    const isTruck = kind === 'truck';
+    const units = isTruck ? trucks : trailers;
+    return '<form class="maint-addsvc hidden" data-addsvc="' + kind + '" style="margin:0 0 14px">' +
+      '<div class="form-grid">' +
+      '<label>' + (isTruck ? 'Truck' : 'Trailer') + ' <select name="unitId">' + unitOptions(units, isTruck ? 'truck' : 'trailer') + '</select></label>' +
+      '<label>Service name <input name="name" required placeholder="' + (isTruck ? 'e.g. Drive Tires' : 'e.g. Reefer Service') + '"></label>' +
+      '<label>Every (' + (isTruck ? 'miles' : 'hours') + ') <input name="interval" type="number" min="1" step="any" required placeholder="' + (isTruck ? 'e.g. 20000' : 'e.g. 1000') + '"></label>' +
+      '<label>Last done at (' + (isTruck ? 'miles' : 'hours') + ', optional) <input name="lastDone" type="number" min="0" step="any" placeholder="Blank = not done yet"></label>' +
+      '</div>' +
+      '<div class="form-grid hidden" data-newunit="' + kind + '">' +
+      '<label>New ' + (isTruck ? 'truck' : 'trailer') + ' — unit number <input name="newUnitNumber" placeholder="' + (isTruck ? 'e.g. 1303' : 'e.g. 532') + '"></label>' +
+      '<label>Year <input name="newYear" type="number" min="1980" max="2100" placeholder="2022"></label>' +
+      (isTruck
+        ? '<label>Make <input name="newMake" placeholder="Kenworth"></label><label>Model <input name="newModel" placeholder="T680"></label>'
+        : '<label>Kind <input name="newKind" placeholder="Reefer"></label>') +
+      '</div>' +
+      '<div class="form-actions"><button class="btn btn-sm" type="submit">Add service</button> ' +
+      '<button class="btn-ghost btn-sm" type="button" data-addsvc-cancel="' + kind + '">Cancel</button></div></form>';
+  };
+  const sectionHead = (title, kind) => '<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin:24px 0 10px">' +
+    '<h2 class="cf-h2" style="margin:0">' + title + '</h2>' +
+    '<button class="btn btn-sm" data-addsvc-open="' + kind + '">+ Add service</button></div>';
   const logRows = log.map((l) => '<div class="cf-row"><div class="cf-row-main"><strong>' + esc(l.itemName) + '</strong> ' +
-    '<span class="muted">· Truck ' + esc(l.truckUnit || '') + (l.shop ? ' · ' + esc(l.shop) : '') + (l.note ? ' · ' + esc(l.note) : '') + '</span></div>' +
-    '<span class="muted">' + esc(String(l.doneAt || '').slice(0, 10)) + (l.doneMi ? ' · ' + fmtMi(l.doneMi) + ' mi' : '') + '</span>' +
+    '<span class="muted">· ' + (l.trailerUnit ? 'Trailer ' + esc(l.trailerUnit) : 'Truck ' + esc(l.truckUnit || '')) + (l.shop ? ' · ' + esc(l.shop) : '') + (l.note ? ' · ' + esc(l.note) : '') + '</span></div>' +
+    '<span class="muted">' + esc(String(l.doneAt || '').slice(0, 10)) + (l.doneHrs !== null && l.doneHrs !== undefined ? ' · ' + fmtHrs(l.doneHrs) + ' hrs' : (l.doneMi ? ' · ' + fmtMi(l.doneMi) + ' mi' : '')) + '</span>' +
     '<span class="cf-amt out">' + (l.costCents ? '−' + fmtMoney(l.costCents) : '—') + '</span>' +
     (l.url ? '<a class="btn-ghost btn-sm" href="' + l.url + '" target="_blank" rel="noopener">Invoice</a>' : '') + '</div>').join('');
-  main.innerHTML = '<div class="rc-head"><h1>Maintenance</h1><span class="muted">Miles update by themselves from TRC — you only tap “Mark done”.</span></div>' +
+  main.innerHTML = '<div class="rc-head"><h1>Maintenance</h1><span class="muted">Truck miles update by themselves from TRC — you only tap “Mark done”. Trailer services run on reefer hours.</span></div>' +
+    sectionHead('Trucks', 'truck') + addSvcForm('truck') +
     (trucks.length ? trucks.map(truckPanel).join('') : '<p class="empty">No trucks yet.</p>') +
+    sectionHead('Trailers', 'trailer') + addSvcForm('trailer') +
+    (trailers.length ? trailers.map(trailerPanel).join('') : '<p class="empty">No trailers yet.</p>') +
     '<h2 class="cf-h2">Recent service history</h2>' + (logRows || '<p class="empty">Nothing serviced yet.</p>');
   main.querySelectorAll('[data-done]').forEach((b) => b.addEventListener('click', () => {
     const f = main.querySelector('[data-doneform="' + b.dataset.done + '"]');
@@ -4028,7 +4097,7 @@ async function viewMaintenance(main) {
   }));
   main.querySelectorAll('[data-setlast]').forEach((b) => b.addEventListener('click', () => {
     const f = main.querySelector('[data-lastform="' + b.dataset.setlast + '"]');
-    if (f) { f.classList.toggle('hidden'); const inp = f.querySelector('[name="lastDoneMi"]'); if (inp) inp.focus(); }
+    if (f) { f.classList.toggle('hidden'); const inp = f.querySelector('[name="lastDoneVal"]'); if (inp) inp.focus(); }
   }));
   main.querySelectorAll('[data-lastcancel]').forEach((b) => b.addEventListener('click', () => {
     const f = main.querySelector('[data-lastform="' + b.dataset.lastcancel + '"]');
@@ -4037,9 +4106,9 @@ async function viewMaintenance(main) {
   main.querySelectorAll('[data-lastform]').forEach((f) => f.addEventListener('submit', async (e) => {
     e.preventDefault();
     const fd = new FormData(f);
-    const mi = Number(fd.get('lastDoneMi'));
-    if (!Number.isFinite(mi) || mi < 0) { toast('Enter the miles as a number.', 'error'); return; }
-    const body = { lastDoneMi: Math.round(mi) };
+    const v = Number(fd.get('lastDoneVal'));
+    if (!Number.isFinite(v) || v < 0) { toast('Enter it as a number.', 'error'); return; }
+    const body = f.dataset.kind === 'hrs' ? { lastDoneHrs: v } : { lastDoneMi: Math.round(v) };
     const dt = fd.get('lastDoneDate');
     if (dt) body.lastDoneAt = dt;
     try {
@@ -4061,15 +4130,63 @@ async function viewMaintenance(main) {
       renderAdminView('maintenance');
     } catch (err) { showError(err); }
   }));
-  main.querySelectorAll('[data-additem]').forEach((f) => f.addEventListener('submit', async (e) => {
+  main.querySelectorAll('[data-addsvc-open]').forEach((b) => b.addEventListener('click', () => {
+    const f = main.querySelector('[data-addsvc="' + b.dataset.addsvcOpen + '"]');
+    if (f) f.classList.toggle('hidden');
+  }));
+  main.querySelectorAll('[data-addsvc-cancel]').forEach((b) => b.addEventListener('click', () => {
+    const f = main.querySelector('[data-addsvc="' + b.dataset.addsvcCancel + '"]');
+    if (f) { f.reset(); f.classList.add('hidden'); }
+  }));
+  main.querySelectorAll('[data-addsvc] select[name="unitId"]').forEach((sel) => sel.addEventListener('change', () => {
+    const form = sel.closest('[data-addsvc]');
+    const block = form ? form.querySelector('[data-newunit]') : null;
+    if (block) block.classList.toggle('hidden', sel.value !== '__new__');
+  }));
+  main.querySelectorAll('[data-addsvc]').forEach((f) => f.addEventListener('submit', async (e) => {
     e.preventDefault();
+    const kind = f.dataset.addsvc;
     const fd = new FormData(f);
     try {
-      await api('/api/admin/maintenance/items', {
-        method: 'POST',
-        body: JSON.stringify({ truckId: Number(f.dataset.additem), name: String(fd.get('name') || '').trim(), intervalMi: Number(fd.get('intervalMi')) }),
-      });
+      let unitId = fd.get('unitId');
+      if (unitId === '__new__') {
+        const unitNumber = String(fd.get('newUnitNumber') || '').trim();
+        if (!unitNumber) { toast('Enter the new unit number.', 'error'); return; }
+        const yr = Number(fd.get('newYear'));
+        const payload = kind === 'truck'
+          ? { unitNumber, year: Number.isFinite(yr) && yr ? yr : undefined, make: String(fd.get('newMake') || '').trim() || undefined, model: String(fd.get('newModel') || '').trim() || undefined }
+          : { unitNumber, year: Number.isFinite(yr) && yr ? yr : undefined, kind: String(fd.get('newKind') || '').trim() || undefined };
+        const created = await api(kind === 'truck' ? '/api/admin/trucks' : '/api/admin/trailers', { method: 'POST', body: JSON.stringify(payload) });
+        unitId = created && created.id;
+        if (!unitId) throw new Error('The new unit was added but its id did not come back.');
+      }
+      const name = String(fd.get('name') || '').trim();
+      const interval = Number(fd.get('interval'));
+      const lastRaw = fd.get('lastDone');
+      const hasLast = lastRaw !== null && String(lastRaw).trim() !== '';
+      const body = kind === 'truck'
+        ? { truckId: Number(unitId), name, intervalMi: interval, ...(hasLast ? { lastDoneMi: Number(lastRaw) } : {}) }
+        : { trailerId: Number(unitId), name, intervalHrs: interval, ...(hasLast ? { lastDoneHrs: Number(lastRaw) } : {}) };
+      await api('/api/admin/maintenance/items', { method: 'POST', body: JSON.stringify(body) });
       toast('Service added.', 'ok');
+      renderAdminView('maintenance');
+    } catch (err) { showError(err); }
+  }));
+  main.querySelectorAll('[data-hours-open]').forEach((b) => b.addEventListener('click', () => {
+    const f = main.querySelector('[data-hoursform="' + b.dataset.hoursOpen + '"]');
+    if (f) { f.classList.toggle('hidden'); const inp = f.querySelector('[name="hours"]'); if (inp) inp.focus(); }
+  }));
+  main.querySelectorAll('[data-hours-cancel]').forEach((b) => b.addEventListener('click', () => {
+    const f = main.querySelector('[data-hoursform="' + b.dataset.hoursCancel + '"]');
+    if (f) { f.reset(); f.classList.add('hidden'); }
+  }));
+  main.querySelectorAll('[data-hoursform]').forEach((f) => f.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const hrs = Number(new FormData(f).get('hours'));
+    if (!Number.isFinite(hrs) || hrs < 0) { toast('Enter the reefer hours as a number.', 'error'); return; }
+    try {
+      await api('/api/admin/maintenance/trailers/' + f.dataset.hoursform + '/hours', { method: 'POST', body: JSON.stringify({ hours: hrs }) });
+      toast('Reefer hours saved.', 'ok');
       renderAdminView('maintenance');
     } catch (err) { showError(err); }
   }));
@@ -5803,12 +5920,16 @@ async function viewFactoring(main) {
     try {
       const r = await api('/api/admin/otr-api/broker-check?' + (isDot ? 'dot=' : 'mc=') + encodeURIComponent(num));
       const stageNote = r.stage ? ' <span class="small muted">(stage test system)</span>' : '';
+      const verdictBanner = (color, bg, big, sub) =>
+        '<div style="border-radius:14px;padding:16px 18px;margin:6px 0 4px;background:' + bg + '">' +
+        '<div style="font-size:25px;font-weight:800;letter-spacing:.02em;color:' + color + '">' + big + '</div>' +
+        (sub ? '<div class="small" style="margin-top:3px">' + sub + '</div>' : '') + '</div>';
       if (r.decision === 'approved') {
-        box.innerHTML = '<p><span class="pill green">Factorable — Approved</span>' + stageNote + '</p>' + (r.message ? '<p class="small muted">' + esc(r.message) + '</p>' : '');
+        box.innerHTML = verdictBanner('#22c55e', 'rgba(34,197,94,.13)', '✓ Approved', 'OTR will factor this broker.' + (r.stage ? ' Shown from OTR\'s stage test system — the live answer lands with production access.' : '')) + (r.message ? '<p class="small muted">' + esc(r.message) + '</p>' : '');
       } else if (r.decision === 'not_approved') {
-        box.innerHTML = '<p><span class="pill red">Not Approved — do not submit</span>' + stageNote + '</p>' + (r.message ? '<p class="small muted">' + esc(r.message) + '</p>' : '');
+        box.innerHTML = verdictBanner('#f87171', 'rgba(248,113,113,.13)', '✕ Not Approved', 'Do NOT book this broker expecting OTR to factor it.' + (r.stage ? ' Shown from OTR\'s stage test system.' : '')) + (r.message ? '<p class="small muted">' + esc(r.message) + '</p>' : '');
       } else if (r.decision === 'call_office') {
-        box.innerHTML = '<p><span class="pill gold">Call Office — extra review needed</span>' + stageNote + '</p>' + (r.message ? '<p class="small muted">' + esc(r.message) + '</p>' : '');
+        box.innerHTML = verdictBanner('#F2B705', 'rgba(242,183,5,.13)', '☎ Call Office', 'OTR wants a call before they factor this broker.' + (r.stage ? ' Shown from OTR\'s stage test system — the live answer lands with production access.' : '')) + (r.message ? '<p class="small muted">' + esc(r.message) + '</p>' : '');
       } else if (r.decision === 'no_decision') {
         box.innerHTML = '<p><span class="pill">No decision from OTR</span>' + stageNote + '</p>' +
           '<p class="small muted">' + esc(r.message || '') + (r.stage ? ' The stage sandbox holds no broker decisions — this check goes fully live with production access.' : '') + '</p>';
