@@ -5835,12 +5835,62 @@ async function viewFactoring(main) {
     '</div>' +
     '<div id="fxBrokerResult" class="mt"></div>' +
     '</div>';
+  // Create Invoice — direct to OTR via the API (owner, 2026-12-01):
+  // the portal window can never sign in (OTR refuses logins that
+  // arrive from this server), so the invoice is created through
+  // OTR's Carrier API right here: pick a load, the form prefills
+  // from the load + its rate con, the admin adds the broker's MC,
+  // and the paperwork attaches from the load's own files after.
+  const fxInvLoads = (Array.isArray(factoring) ? factoring : []).filter((f) => f.factoringStatus === 'not_submitted' || f.factoringStatus === 'queued');
+  const fxInvField = (id, label, type, val) =>
+    '<div style="flex:1;min-width:140px"><label class="small muted" for="' + id + '">' + label + '</label>' +
+    '<input type="' + type + '" id="' + id + '" value="' + esc(val || '') + '" style="width:100%"></div>';
+  const fxInvCard = '<div class="card fx-card"><h2>Create Invoice — direct to OTR</h2>' +
+    '<p class="small muted">This is the working way to create an invoice — it talks to OTR’s own system directly, no sign-in window (OTR refuses window sign-ins that come from a server). Pick a load, add the broker’s MC number, and the invoice is created and submitted at OTR on the spot. The rate con and delivery BOL attach from the load’s own files right after.</p>' +
+    (fxInvLoads.length
+      ? '<div style="max-width:560px"><label class="small muted" for="fxInvLoad">Load</label>' +
+        '<select id="fxInvLoad" style="width:100%"><option value="">Pick a load…</option>' +
+        fxInvLoads.map(f => '<option value="' + f.loadId + '">' + esc(f.reference) + ' — ' + esc(f.broker || 'Unknown broker') + (f.rateCents != null ? ' · ' + fmtMoney(f.rateCents) : '') + ' · ' + esc(fxPlace(f.pickupCity, f.pickupState)) + ' → ' + esc(fxPlace(f.deliveryCity, f.deliveryState)) + '</option>').join('') +
+        '</select></div>' +
+        '<div id="fxInvForm" hidden>' +
+        '<p class="mt"><strong id="fxInvBrokerName"></strong></p>' +
+        '<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end">' +
+        fxInvField('fxInvMc', 'Broker MC number *', 'text', '') +
+        '<button type="button" class="btn" id="fxInvMcCheck">Check broker</button>' +
+        '</div>' +
+        '<div id="fxInvMcResult"></div>' +
+        '<div style="display:flex;gap:10px;flex-wrap:wrap">' +
+        fxInvField('fxInvNo', 'Invoice number *', 'text', '') +
+        fxInvField('fxInvPo', 'PO number *', 'text', '') +
+        fxInvField('fxInvAmount', 'Amount (USD) *', 'text', '') +
+        '</div>' +
+        '<div style="display:flex;gap:10px;flex-wrap:wrap">' +
+        fxInvField('fxInvDate', 'Invoice date *', 'date', '') +
+        fxInvField('fxInvShip', 'Ship / pickup date', 'date', '') +
+        fxInvField('fxInvDeliv', 'Delivery date', 'date', '') +
+        '</div>' +
+        '<div style="display:flex;gap:10px;flex-wrap:wrap">' +
+        fxInvField('fxInvFromCity', 'Pickup city *', 'text', '') +
+        fxInvField('fxInvFromState', 'Pickup state *', 'text', '') +
+        fxInvField('fxInvFromZip', 'Pickup ZIP *', 'text', '') +
+        '</div>' +
+        '<div style="display:flex;gap:10px;flex-wrap:wrap">' +
+        fxInvField('fxInvToCity', 'Delivery city *', 'text', '') +
+        fxInvField('fxInvToState', 'Delivery state *', 'text', '') +
+        fxInvField('fxInvToZip', 'Delivery ZIP *', 'text', '') +
+        '</div>' +
+        '<p class="mt"><button type="button" class="btn btn-gold" id="fxInvSubmit">Create &amp; submit invoice at OTR</button></p>' +
+        '</div>' +
+        '<div id="fxInvResult" class="mt"></div>'
+      : '<p class="empty">Nothing waiting — every load is already in at OTR.</p>') +
+    '</div>';
   main.innerHTML = '<div class="rc-page"><div class="rc-head"><h1>OTR Factoring</h1></div>' +
     '<p class="small muted">Synced with OTR Solutions — whatever OTR shows, shows here.</p>' +
     fxApiCard +
+    fxInvCard +
     '<div class="card fx-card"><div class="fx-create">' +
     '<button type="button" class="btn btn-gold fx-create-btn" id="fxCreateBtn">Create Invoice</button>' +
-    '<p class="small muted fx-create-note">Opens OTR’s web portal in a window on this page. OTR currently refuses the sign-in when it comes through this server (the same login works on OTR’s own site) — if the window says Login Failed, use the window’s “Open OTR portal in a new tab” button instead: that is OTR’s own site, your sign-in works there, and the invoice still lands in the list below automatically.</p>' +
+    '<p class="small muted fx-create-note">Opens OTR’s web portal in a window on this page. Right now OTR refuses sign-ins that arrive from this server, so the window cannot log in — use “Create Invoice — direct to OTR” above instead; it needs no window, and the invoice lands in the list below automatically.</p>' +
     '</div></div>' +
     fxBrokerCard +
     (pkList.length ? '<div class="card fx-card"><h2>Paperwork packets — for new invoices</h2>' +
@@ -5903,6 +5953,118 @@ async function viewFactoring(main) {
   main.querySelectorAll('[data-fx-packet]').forEach(b => b.addEventListener('click', () => {
     downloadFileAction('/api/admin/factoring/' + b.dataset.fxPacket + '/packet', b.dataset.fxRef + '-paperwork.pdf');
   }));
+  // Create Invoice (API) wiring: prefill on load pick, MC check,
+  // create + submit, then one-click paperwork attach per file.
+  const fxInvLoadSel = main.querySelector('#fxInvLoad');
+  if (fxInvLoadSel) {
+    let fxInvPrefill = null;
+    const fxInvSet = (id, v) => { const el = main.querySelector('#' + id); if (el) el.value = v == null ? '' : v; };
+    fxInvLoadSel.addEventListener('change', async () => {
+      const form = main.querySelector('#fxInvForm');
+      const result = main.querySelector('#fxInvResult');
+      result.innerHTML = '';
+      main.querySelector('#fxInvMcResult').innerHTML = '';
+      if (!fxInvLoadSel.value) { form.hidden = true; fxInvPrefill = null; return; }
+      try {
+        const p = await api('/api/admin/otr-api/load-prefill/' + fxInvLoadSel.value);
+        fxInvPrefill = p;
+        main.querySelector('#fxInvBrokerName').textContent = (p.broker || 'Broker') + ' · ' + p.reference;
+        fxInvSet('fxInvNo', p.invoiceNo);
+        fxInvSet('fxInvPo', p.poNumber);
+        fxInvSet('fxInvAmount', p.amountDollars);
+        fxInvSet('fxInvDate', p.invoiceDate);
+        fxInvSet('fxInvShip', p.shipDate);
+        fxInvSet('fxInvDeliv', p.deliveryDate);
+        fxInvSet('fxInvFromCity', p.fromCity);
+        fxInvSet('fxInvFromState', p.fromState);
+        fxInvSet('fxInvFromZip', p.fromZip);
+        fxInvSet('fxInvToCity', p.toCity);
+        fxInvSet('fxInvToState', p.toState);
+        fxInvSet('fxInvToZip', p.toZip);
+        fxInvSet('fxInvMc', '');
+        form.hidden = false;
+      } catch (e) {
+        result.innerHTML = '<p class="small" style="color:#f87171">' + esc(e.message || 'Could not load that load') + '</p>';
+      }
+    });
+    main.querySelector('#fxInvMcCheck').addEventListener('click', async () => {
+      const box = main.querySelector('#fxInvMcResult');
+      const mc = (main.querySelector('#fxInvMc').value || '').replace(/\D/g, '');
+      if (mc.length < 4) { box.innerHTML = '<p class="small" style="color:#f87171">Enter the broker’s MC number first.</p>'; return; }
+      box.innerHTML = '<p class="small muted">Checking with OTR…</p>';
+      try {
+        const r = await api('/api/admin/otr-api/broker-check?mc=' + encodeURIComponent(mc));
+        const label = { approved: '✓ Approved — OTR will factor this broker.', not_approved: '✕ Not Approved — do not send this invoice.', call_office: '☎ Call Office — OTR wants a call first.', no_decision: 'OTR returned no decision for this broker.', unknown: 'OTR answered without a clear decision.' }[r.decision] || 'OTR answered.';
+        const color = r.decision === 'approved' ? '#22c55e' : r.decision === 'not_approved' ? '#f87171' : r.decision === 'call_office' ? '#F2B705' : '';
+        box.innerHTML = '<p class="small" style="font-weight:700' + (color ? ';color:' + color : '') + '">' + esc(label) + (r.stage ? ' <span class="muted" style="font-weight:400">(stage test system)</span>' : '') + '</p>' + (r.message ? '<p class="small muted">' + esc(r.message) + '</p>' : '');
+      } catch (e) {
+        box.innerHTML = '<p class="small" style="color:#f87171">' + esc(e.message || 'Broker check failed') + '</p>';
+      }
+    });
+    main.querySelector('#fxInvSubmit').addEventListener('click', async () => {
+      const btn = main.querySelector('#fxInvSubmit');
+      const result = main.querySelector('#fxInvResult');
+      const get = (id) => (main.querySelector('#' + id).value || '').trim();
+      const body = {
+        loadId: Number(fxInvLoadSel.value),
+        brokerMc: get('fxInvMc'),
+        invoiceNo: get('fxInvNo'),
+        poNumber: get('fxInvPo'),
+        amountDollars: get('fxInvAmount'),
+        invoiceDate: get('fxInvDate'),
+        shipDate: get('fxInvShip'),
+        deliveryDate: get('fxInvDeliv'),
+        fromCity: get('fxInvFromCity'),
+        fromState: get('fxInvFromState'),
+        fromZip: get('fxInvFromZip'),
+        toCity: get('fxInvToCity'),
+        toState: get('fxInvToState'),
+        toZip: get('fxInvToZip'),
+      };
+      btn.disabled = true;
+      result.innerHTML = '<p class="small muted">Sending to OTR…</p>';
+      try {
+        const r = await api('/api/admin/otr-api/invoices', { method: 'POST', body: JSON.stringify(body) });
+        let html = '<div style="border-radius:14px;padding:16px 18px;background:rgba(34,197,94,.13)">' +
+          '<div style="font-size:20px;font-weight:800;color:#22c55e">✓ Invoice created at OTR</div>' +
+          '<div class="small" style="margin-top:3px">' + esc(r.brokerName || '') + ' · Invoice ' + esc(r.invoiceNo) + ' · OTR invoice #' + esc(String(r.invoiceId)) + ' — now Pending at OTR' + (r.stage ? ' (stage test system — no real money moves there)' : '') + '.</div></div>';
+        const attach = [];
+        if (fxInvPrefill && fxInvPrefill.rateCon) attach.push({ kind: 'rc', label: 'Send rate confirmation', name: fxInvPrefill.rateCon.name });
+        ((fxInvPrefill && fxInvPrefill.deliveryBols) || []).forEach(b => attach.push({ kind: 'document', documentId: b.documentId, label: 'Send delivery BOL', name: b.name }));
+        if (attach.length) {
+          html += '<p class="small muted mt">Now send the paperwork — OTR needs the rate con and the delivery BOL on the invoice:</p>' +
+            attach.map((a, i) => '<div style="display:flex;gap:10px;align-items:center;margin-top:6px;flex-wrap:wrap"><button type="button" class="btn btn-sm" data-fx-attach="' + i + '">' + a.label + '</button><span class="small muted">' + esc(a.name) + '</span><span class="small" data-fx-attach-result="' + i + '"></span></div>').join('');
+        } else {
+          html += '<p class="small mt" style="color:#F2B705">This load has no rate con or delivery BOL files in the portal to attach — add them in Documents first.</p>';
+        }
+        html += '<p class="mt"><button type="button" class="btn btn-sm" id="fxInvAgain">Refresh this page</button></p>';
+        result.innerHTML = html;
+        result.querySelectorAll('[data-fx-attach]').forEach(bEl => bEl.addEventListener('click', async () => {
+          const a = attach[Number(bEl.dataset.fxAttach)];
+          const slot = result.querySelector('[data-fx-attach-result="' + bEl.dataset.fxAttach + '"]');
+          bEl.disabled = true;
+          slot.textContent = 'Sending…';
+          try {
+            const ar = await api('/api/admin/otr-api/invoices/' + r.invoiceId + '/attach', { method: 'POST', body: JSON.stringify({ kind: a.kind, loadId: body.loadId, documentId: a.documentId }) });
+            if (ar.ok) {
+              slot.innerHTML = '<span style="color:#22c55e;font-weight:700">✓ Sent</span>';
+            } else {
+              slot.innerHTML = '<span style="color:#f87171;font-weight:700">✕ OTR refused it</span> <span class="muted">' + esc(ar.message || '') + (ar.stage ? ' (stage test system)' : '') + '</span>';
+              bEl.disabled = false;
+            }
+          } catch (e) {
+            slot.innerHTML = '<span style="color:#f87171">' + esc(e.message || 'Upload failed') + '</span>';
+            bEl.disabled = false;
+          }
+        }));
+        const again = result.querySelector('#fxInvAgain');
+        if (again) again.addEventListener('click', () => viewFactoring(main));
+      } catch (e) {
+        result.innerHTML = '<p class="small" style="color:#f87171">' + esc(e.message || 'OTR refused the invoice') + '</p>';
+        btn.disabled = false;
+      }
+    });
+  }
   const fxBrokerBtn = main.querySelector('#fxBrokerBtn');
   if (fxBrokerBtn) fxBrokerBtn.addEventListener('click', async () => {
     const box = main.querySelector('#fxBrokerResult');
