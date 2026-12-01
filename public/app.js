@@ -1467,10 +1467,10 @@ function liveViewBusy(view, main) {
   if (view === 'cashflow' && cfOutlookPick) return true;
   if (view === 'loads' && state.editingLoadId) return true;
   if (view === 'factoring') {
-    // The OTR portal window is open: hold the swap off so the
-    // admin's work inside OTR is never wiped by a refresh.
-    const ov = document.getElementById('fxOtrOverlay');
-    if (ov && !ov.hidden) return true;
+    // The Create Invoice form is open (a load is picked): hold the
+    // swap off so a half-filled invoice is never wiped by a refresh.
+    const invForm = main.querySelector('#fxInvForm:not([hidden])');
+    if (invForm) return true;
   }
   if (view === 'ratecons') {
     if (state.rcOutlook) return true;
@@ -5729,7 +5729,17 @@ async function renderDriverView(view) {
 }
 
 /* OTR Factoring (owner, 2026-11-23): its OWN sidebar section, directly
-   under Rate Cons. The section does exactly two things:
+   under Rate Cons.
+   CURRENT STATE (owner, 2026-12-01 — this supersedes the window
+   history below): the gold Create Invoice WINDOW button and its
+   overlay are REMOVED at the owner's direction. Create Invoice is
+   the direct API form on this page ("Create Invoice — direct to
+   OTR"): pick a load, fields prefill, payment method is chosen,
+   the rate confirmation + delivery BOL attach AUTOMATICALLY after
+   the invoice is created — each file listed with a View button and
+   a tick box, plus an Add-a-file option. Broker Check and the
+   synced invoice list remain. The history that follows explains
+   how the page got here:
    1) One gold "Create Invoice" button opens OTR's app
       (app.otrsolutions.com) embedded in an overlay right on this
       page — the admin signs in once with the OTR login and creates
@@ -5882,6 +5892,13 @@ async function viewFactoring(main) {
         fxInvField('fxInvToState', 'Delivery state *', 'text', '') +
         fxInvField('fxInvToZip', 'Delivery ZIP *', 'text', '') +
         '</div>' +
+        '<div class="mt"><strong>Paperwork — attached automatically</strong></div>' +
+        '<div id="fxInvDocs"><p class="small muted">Pick a load first.</p></div>' +
+        '<div style="display:flex;gap:10px;align-items:center;margin-top:8px;flex-wrap:wrap">' +
+        '<button type="button" class="btn btn-sm" id="fxInvAddBtn">Add a file</button>' +
+        '<span class="small muted">View each file to check it. Wrong one? Uncheck it. Missing? Add it — it is filed as a delivery BOL on this load and attached automatically.</span></div>' +
+        '<input type="file" id="fxInvAddFile" accept="application/pdf,image/jpeg,image/png" hidden>' +
+        '<div id="fxInvAddResult"></div>' +
         '<p class="mt"><button type="button" class="btn btn-gold" id="fxInvSubmit">Create &amp; submit invoice at OTR</button></p>' +
         '</div>' +
         '<div id="fxInvResult" class="mt"></div>'
@@ -5891,77 +5908,67 @@ async function viewFactoring(main) {
     '<p class="small muted">Synced with OTR Solutions — whatever OTR shows, shows here.</p>' +
     fxApiCard +
     fxInvCard +
-    '<div class="card fx-card"><div class="fx-create">' +
-    '<button type="button" class="btn btn-gold fx-create-btn" id="fxCreateBtn">Create Invoice</button>' +
-    '<p class="small muted fx-create-note">Opens OTR’s web portal in a window on this page. Right now OTR refuses sign-ins that arrive from this server, so the window cannot log in — use “Create Invoice — direct to OTR” above instead; it needs no window, and the invoice lands in the list below automatically.</p>' +
-    '</div></div>' +
     fxBrokerCard +
     (pkList.length ? '<div class="card fx-card"><h2>Paperwork packets — for new invoices</h2>' +
-    '<p class="small muted">OTR’s window can only take files from your computer. Download a load’s packet — only the rate con and the delivery BOL in one PDF, nothing else — then pick that one file in Add Paperwork.</p>' +
+    '<p class="small muted">For creating an invoice by hand on OTR’s own site: download a load’s packet — only the rate con and the delivery BOL in one PDF, nothing else. The form above already attaches these automatically.</p>' +
     '<div class="fx-rows">' + pkRows + '</div></div>' : '') +
     '<div class="card fx-card"><h2>Factored invoices — synced from OTR</h2>' +
     (fxList.length ? '<div class="fx-rows">' + fxRows + '</div>' : '<p class="empty">No invoices yet — every invoice you submit at OTR lands here automatically with OTR’s live status.</p>') +
-    '</div>' +
-    '<div class="fx-otr-overlay" id="fxOtrOverlay" hidden>' +
-    '<div class="fx-otr-panel">' +
-    '<div class="fx-otr-head"><span class="fx-otr-title">OTR Solutions — Create Invoice</span>' +
-    '<span class="fx-otr-head-btns">' +
-    '<button type="button" class="btn btn-ghost btn-sm" id="fxOtrPopup">Open OTR portal in a new tab</button>' +
-    '<button type="button" class="btn btn-ghost btn-sm" id="fxOtrClose">Close</button>' +
-    '</span></div>' +
-    '<div class="fx-otr-loading" id="fxOtrLoading" hidden>Loading OTR’s portal…</div>' +
-    '<iframe class="fx-otr-frame" id="fxOtrFrame" width="100%" height="100%" title="OTR Solutions portal" allow="clipboard-write; camera; microphone" allowfullscreen></iframe>' +
-    '</div></div></div>';
-  // (app.otrsolutions.com), and NOT in a new browser tab. The portal
-  // sends X-Frame-Options: SAMEORIGIN (re-verified live 2026-11-30),
-  // so the frame loads it through this server's /otr-proxy, which
-  // strips the framing lock (the path is fetched fresh on first open
-  // — it changes whenever the server restarts). The frame src is
-  // assigned exactly once, while the overlay is visible at full
-  // size; closing and reopening never reloads it, so the admin's
-  // OTR session and in-progress invoice survive.
-  const overlay = main.querySelector('#fxOtrOverlay');
-  const frame = main.querySelector('#fxOtrFrame');
-  const loading = main.querySelector('#fxOtrLoading');
-  let fxOtrStarted = false;
-  frame.addEventListener('load', () => { if (fxOtrStarted) loading.hidden = true; });
-  main.querySelector('#fxCreateBtn').addEventListener('click', async () => {
-    overlay.hidden = false;
-    if (!fxOtrStarted) {
-      fxOtrStarted = true;
-      loading.hidden = false;
-      try {
-        const p = await api('/api/admin/otr-api/proxy-path');
-        frame.src = p.path;
-        // The portal's own load event can lag far behind its
-        // proxied subresources, long after the page inside is
-        // already usable — so also watch the frame document
-        // itself (same-origin through the proxy) and drop the
-        // loading strip as soon as it has real content.
-        const fxLoadWatch = setInterval(() => {
-          let has = false;
-          try { const d = frame.contentDocument; has = !!(d && d.body && d.body.children.length); } catch (e) {}
-          if (has || loading.hidden) { loading.hidden = true; clearInterval(fxLoadWatch); }
-        }, 500);
-        setTimeout(() => clearInterval(fxLoadWatch), 30000);
-      } catch (e) {
-        loading.textContent = 'Could not load OTR’s portal — please try again.';
-      }
-    }
-  });
-  main.querySelector('#fxOtrClose').addEventListener('click', () => { overlay.hidden = true; });
-  main.querySelector('#fxOtrPopup').addEventListener('click', () => {
-    window.open('https://portal.otrsolutions.com', 'otrPortal', 'width=1200,height=800,menubar=no,toolbar=no,location=yes,status=no,noopener');
-  });
+    '</div></div>';
+  // The OTR portal window (gold button + overlay) was REMOVED at the
+  // owner's direction on 2026-12-01: OTR never lets it sign in from
+  // this server, and the direct API form above is the Create Invoice
+  // path now. The server's /otr-proxy stays in place, unused.
   main.querySelectorAll('[data-fx-packet]').forEach(b => b.addEventListener('click', () => {
     downloadFileAction('/api/admin/factoring/' + b.dataset.fxPacket + '/packet', b.dataset.fxRef + '-paperwork.pdf');
   }));
   // Create Invoice (API) wiring: prefill on load pick, MC check,
-  // create + submit, then one-click paperwork attach per file.
+  // create + submit, then the ticked paperwork attaches automatically.
   const fxInvLoadSel = main.querySelector('#fxInvLoad');
   if (fxInvLoadSel) {
     let fxInvPrefill = null;
     const fxInvSet = (id, v) => { const el = main.querySelector('#' + id); if (el) el.value = v == null ? '' : v; };
+    // Paperwork rows (owner, 2026-12-01): every file that will be
+    // attached is listed with a View button and a tick box — view it
+    // to check the system picked the right file, untick a wrong one,
+    // and "Add a file" files his own file as a delivery BOL on the
+    // load so it joins the list. Ticked files attach automatically
+    // right after the invoice is created.
+    const fxInvDocRow = (checkVal, label, name, url) =>
+      '<div style="display:flex;gap:10px;align-items:center;margin-top:6px;flex-wrap:wrap">' +
+      '<label class="small" style="display:flex;gap:6px;align-items:center"><input type="checkbox" data-fx-doc="' + checkVal + '" checked> ' + label + '</label>' +
+      '<span class="small muted">' + esc(name) + '</span>' +
+      (url ? '<button type="button" class="btn btn-ghost btn-sm" data-fx-view="' + esc(url) + '" data-fx-view-name="' + esc(name) + '">View</button>' : '') +
+      '</div>';
+    const fxInvDocsBox = main.querySelector('#fxInvDocs');
+    if (fxInvDocsBox) fxInvDocsBox.addEventListener('click', (e) => {
+      const b = e.target.closest('[data-fx-view]');
+      if (b) window.viewFile(b.dataset.fxView, b.dataset.fxViewName || 'file');
+    });
+    const fxInvAddBtn = main.querySelector('#fxInvAddBtn');
+    const fxInvAddFile = main.querySelector('#fxInvAddFile');
+    if (fxInvAddBtn && fxInvAddFile) {
+      fxInvAddBtn.addEventListener('click', () => fxInvAddFile.click());
+      fxInvAddFile.addEventListener('change', async () => {
+        const file = fxInvAddFile.files && fxInvAddFile.files[0];
+        fxInvAddFile.value = '';
+        if (!file || !fxInvLoadSel.value) return;
+        const slot = main.querySelector('#fxInvAddResult');
+        slot.innerHTML = '<p class="small muted">Adding ' + esc(file.name) + '…</p>';
+        try {
+          const fd = new FormData();
+          fd.append('file', file);
+          fd.append('kind', 'delivery_bol');
+          fd.append('loadId', fxInvLoadSel.value);
+          const d = await api('/api/admin/documents', { method: 'POST', body: fd });
+          if (fxInvDocsBox.querySelector('p')) fxInvDocsBox.innerHTML = '';
+          fxInvDocsBox.insertAdjacentHTML('beforeend', fxInvDocRow('bol-' + d.id, 'Delivery BOL', d.filename || file.name, d.url));
+          slot.innerHTML = '<p class="small" style="color:#22c55e">Added — it will be attached automatically.</p>';
+        } catch (e) {
+          slot.innerHTML = '<p class="small" style="color:#f87171">' + esc(e.message || 'Could not add that file') + '</p>';
+        }
+      });
+    }
     fxInvLoadSel.addEventListener('change', async () => {
       const form = main.querySelector('#fxInvForm');
       const result = main.querySelector('#fxInvResult');
@@ -5986,6 +5993,11 @@ async function viewFactoring(main) {
         fxInvSet('fxInvToZip', p.toZip);
         fxInvSet('fxInvPay', p.paymentMethod || 'ACH');
         fxInvSet('fxInvMc', '');
+        let docsHtml = '';
+        if (p.rateCon) docsHtml += fxInvDocRow('rc', 'Rate confirmation', p.rateCon.name, p.rateCon.url);
+        (p.deliveryBols || []).forEach(b => { docsHtml += fxInvDocRow('bol-' + b.documentId, 'Delivery BOL', b.name, b.url); });
+        fxInvDocsBox.innerHTML = docsHtml || '<p class="small" style="color:#F2B705">No paperwork on file for this load — add the delivery BOL with the button below.</p>';
+        main.querySelector('#fxInvAddResult').innerHTML = '';
         form.hidden = false;
       } catch (e) {
         result.innerHTML = '<p class="small" style="color:#f87171">' + esc(e.message || 'Could not load that load') + '</p>';
@@ -6033,35 +6045,37 @@ async function viewFactoring(main) {
         let html = '<div style="border-radius:14px;padding:16px 18px;background:rgba(34,197,94,.13)">' +
           '<div style="font-size:20px;font-weight:800;color:#22c55e">✓ Invoice created at OTR</div>' +
           '<div class="small" style="margin-top:3px">' + esc(r.brokerName || '') + ' · Invoice ' + esc(r.invoiceNo) + ' · OTR invoice #' + esc(String(r.invoiceId)) + ' — now Pending at OTR' + (r.paymentMethod ? ' · pay by ' + esc(r.paymentMethod) + ' (saved on the load)' : '') + (r.stage ? ' (stage test system — no real money moves there)' : '') + '.</div></div>';
+        // Automatic attach (owner, 2026-12-01): the ticked files —
+        // the rate confirmation and the delivery BOL, nothing else —
+        // go to OTR on their own right after the invoice is created.
         const attach = [];
-        if (fxInvPrefill && fxInvPrefill.rateCon) attach.push({ kind: 'rc', label: 'Send rate confirmation', name: fxInvPrefill.rateCon.name });
-        ((fxInvPrefill && fxInvPrefill.deliveryBols) || []).forEach(b => attach.push({ kind: 'document', documentId: b.documentId, label: 'Send delivery BOL', name: b.name }));
+        main.querySelectorAll('#fxInvDocs [data-fx-doc]').forEach(cb => {
+          if (!cb.checked) return;
+          if (cb.dataset.fxDoc === 'rc') attach.push({ kind: 'rc', label: 'Rate confirmation' });
+          else if (cb.dataset.fxDoc.indexOf('bol-') === 0) attach.push({ kind: 'document', documentId: Number(cb.dataset.fxDoc.slice(4)), label: 'Delivery BOL' });
+        });
         if (attach.length) {
-          html += '<p class="small muted mt">Now send the paperwork — OTR needs the rate con and the delivery BOL on the invoice:</p>' +
-            attach.map((a, i) => '<div style="display:flex;gap:10px;align-items:center;margin-top:6px;flex-wrap:wrap"><button type="button" class="btn btn-sm" data-fx-attach="' + i + '">' + a.label + '</button><span class="small muted">' + esc(a.name) + '</span><span class="small" data-fx-attach-result="' + i + '"></span></div>').join('');
+          html += '<div class="mt"><strong>Paperwork</strong>' +
+            attach.map((a, i) => '<div class="small" style="margin-top:4px">' + a.label + ': <span data-fx-attach-result="' + i + '">attaching…</span></div>').join('') + '</div>';
         } else {
-          html += '<p class="small mt" style="color:#F2B705">This load has no rate con or delivery BOL files in the portal to attach — add them in Documents first.</p>';
+          html += '<p class="small mt" style="color:#F2B705">No paperwork was ticked — nothing attached. OTR will still ask for the rate con and the delivery BOL on this invoice.</p>';
         }
         html += '<p class="mt"><button type="button" class="btn btn-sm" id="fxInvAgain">Refresh this page</button></p>';
         result.innerHTML = html;
-        result.querySelectorAll('[data-fx-attach]').forEach(bEl => bEl.addEventListener('click', async () => {
-          const a = attach[Number(bEl.dataset.fxAttach)];
-          const slot = result.querySelector('[data-fx-attach-result="' + bEl.dataset.fxAttach + '"]');
-          bEl.disabled = true;
-          slot.textContent = 'Sending…';
+        for (let i = 0; i < attach.length; i++) {
+          const a = attach[i];
+          const slot = result.querySelector('[data-fx-attach-result="' + i + '"]');
           try {
             const ar = await api('/api/admin/otr-api/invoices/' + r.invoiceId + '/attach', { method: 'POST', body: JSON.stringify({ kind: a.kind, loadId: body.loadId, documentId: a.documentId }) });
             if (ar.ok) {
-              slot.innerHTML = '<span style="color:#22c55e;font-weight:700">✓ Sent</span>';
+              slot.innerHTML = '<span style="color:#22c55e;font-weight:700">✓ Attached</span>';
             } else {
               slot.innerHTML = '<span style="color:#f87171;font-weight:700">✕ OTR refused it</span> <span class="muted">' + esc(ar.message || '') + (ar.stage ? ' (stage test system)' : '') + '</span>';
-              bEl.disabled = false;
             }
           } catch (e) {
-            slot.innerHTML = '<span style="color:#f87171">' + esc(e.message || 'Upload failed') + '</span>';
-            bEl.disabled = false;
+            slot.innerHTML = '<span style="color:#f87171">' + esc(e.message || 'Attach failed') + '</span>';
           }
-        }));
+        }
         const again = result.querySelector('#fxInvAgain');
         if (again) again.addEventListener('click', () => viewFactoring(main));
       } catch (e) {

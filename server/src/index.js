@@ -6076,7 +6076,7 @@ admin.get('/otr-api/load-prefill/:loadId', (req, res) => {
     .all(load.id)
     .map((d) => {
       const f = getFileRow(d.fileId);
-      return f ? { documentId: d.id, name: f.originalFilename || 'Delivery BOL' } : null;
+      return f ? { documentId: d.id, name: f.originalFilename || 'Delivery BOL', url: '/files/' + d.fileId } : null;
     })
     .filter(Boolean);
   const rcFile = rc && rc.fileId ? getFileRow(rc.fileId) : null;
@@ -6100,7 +6100,7 @@ admin.get('/otr-api/load-prefill/:loadId', (req, res) => {
     toCity: delivery.city || '',
     toState: (rc && rc.deliveryState) || delivery.state || '',
     toZip: factoringZip(load.deliveryLocation) || '',
-    rateCon: rcFile ? { name: rcFile.originalFilename || 'Rate confirmation' } : null,
+    rateCon: rcFile ? { name: rcFile.originalFilename || 'Rate confirmation', url: '/files/' + rc.fileId } : null,
     deliveryBols: bols,
   });
 });
