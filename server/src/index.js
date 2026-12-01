@@ -5891,6 +5891,11 @@ admin.get('/otr-api/brokers', (req, res) => {
 // admins; OTR's own login still gates everything behind it.
 const OTR_PORTAL_ORIGIN = 'https://portal.otrsolutions.com';
 const otrProxyToken = crypto.randomBytes(18).toString('hex');
+// Names of cookies OTR itself has set through this proxy since boot.
+// Only these are forwarded back to OTR: the browser also holds cookies
+// for THIS app (analytics, marketing) that OTR never set and that must
+// not leak into the portal's requests.
+const otrCookieNames = new Set(['ASP.NET_SessionId', '__RequestVerificationToken', '.ASPXAUTH', '.ASPXANONYMOUS']);
 admin.get('/otr-api/proxy-path', (_req, res) => res.json({ ok: true, path: '/otr-proxy/' + otrProxyToken + '/' }));
 
 async function readProxyBody(req) {
@@ -5917,8 +5922,16 @@ app.use('/otr-proxy', async (req, res) => {
     const sub = req.path.slice(prefix.length) || '/';
     const qs = req.url.includes('?') ? req.url.slice(req.url.indexOf('?')) : '';
     const headers = {};
-    for (const h of ['user-agent', 'accept', 'accept-language', 'content-type', 'cookie', 'x-requested-with'])
-      if (req.headers[h]) headers[h] = req.headers[h];
+    for (const [k, v] of Object.entries(req.headers)) {
+      if (['host', 'connection', 'content-length', 'accept-encoding', 'cookie', 'referer', 'origin'].includes(k)) continue;
+      if (typeof v === 'string') headers[k] = v;
+    }
+    const cookieHeader = (req.headers.cookie || '')
+      .split(';')
+      .map((s) => s.trim())
+      .filter((s) => s && otrCookieNames.has(s.split('=')[0].trim()))
+      .join('; ');
+    if (cookieHeader) headers.cookie = cookieHeader;
     if (req.headers.referer)
       headers.referer = req.headers.referer
         .replace(/^https?:\/\/[^/]+/, OTR_PORTAL_ORIGIN)
@@ -5955,6 +5968,8 @@ app.use('/otr-proxy', async (req, res) => {
     });
     const setCookies = typeof r.headers.getSetCookie === 'function' ? r.headers.getSetCookie() : [];
     for (const c of setCookies) {
+      const cName = c.split('=')[0].trim();
+      if (cName) otrCookieNames.add(cName);
       const rewritten =
         c.replace(/;\s*domain=[^;]*/gi, '').replace(/;\s*path=[^;]*/gi, '').replace(/;\s*samesite=[^;]*/gi, '') +
         '; Path=/otr-proxy/' +
@@ -5971,6 +5986,19 @@ app.use('/otr-proxy', async (req, res) => {
           bodyInfo =
             ' fields=' +
             [...params.entries()].map(([k, v]) => k + ':' + v.length).join(',');
+          const hash = (s) => crypto.createHash('sha256').update(s).digest('hex').slice(0, 10);
+          const pw = params.get('Password');
+          if (pw != null) bodyInfo += ' pw#' + hash(pw);
+          const formTok = params.get('__RequestVerificationToken');
+          const cookieTok = (headers.cookie || '')
+            .split(';')
+            .map((s) => s.trim())
+            .find((s) => s.startsWith('__RequestVerificationToken='))
+            ?.split('=')
+            .slice(1)
+            .join('=');
+          if (formTok && cookieTok) bodyInfo += ' tokMatch=' + (hash(formTok) === hash(cookieTok));
+          else if (formTok || cookieTok) bodyInfo += ' tokMatch=missing-one';
         } catch {}
       }
       console.log(
@@ -5981,7 +6009,13 @@ app.use('/otr-proxy', async (req, res) => {
         r.status,
         'loc=' + (r.headers.get('location') || '-'),
         'setCookies=' + setCookies.map((c) => c.split('=')[0]).join(','),
-        'reqCookies=' + reqCookieNames.join(','),
+        'sentCookies=' +
+          (headers.cookie || '')
+            .split(';')
+            .map((s) => s.split('=')[0].trim())
+            .filter(Boolean)
+            .join(','),
+        'offeredCookies=' + reqCookieNames.join(','),
         bodyInfo,
         'loginFailed=' + buf.toString('utf8').includes('Login Failed'),
       );
