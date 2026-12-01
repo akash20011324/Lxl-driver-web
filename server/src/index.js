@@ -1290,6 +1290,44 @@ driver.post('/payroll/trips', upload.single('file'), (req, res) => {
   res.status(201).json(serializePayrollTrip(db.prepare('SELECT * FROM payroll_trips WHERE id = ?').get(id)));
 });
 
+// The driver replaces his trip sheet photo (owner, 2026-12-01): a wrong
+// or blurry shot can be swapped for a new one. The new photo and his
+// corrected numbers replace the old ones and the old file is removed.
+// Allowed any time before the trip is paid; dispatch is notified.
+driver.post('/payroll/trips/:id/replace-sheet', upload.single('file'), (req, res) => {
+  const dropUpload = () => {
+    if (req.file) {
+      try { fs.unlinkSync(req.file.path); } catch { /* already gone */ }
+    }
+  };
+  if (!req.file) return err(res, 400, 'file is required');
+  const trip = db.prepare('SELECT * FROM payroll_trips WHERE id = ? AND driverId = ?').get(req.params.id, req.user.id);
+  if (!trip) { dropUpload(); return err(res, 404, 'Trip not found'); }
+  if (trip.status === 'paid') {
+    dropUpload();
+    return err(res, 400, 'This trip is already paid — ask dispatch if the sheet needs changing');
+  }
+  const { totalMiles, totalFuelCents, expensesCents } = req.body || {};
+  const oldFile = trip.sheetFileId ? getFileRow(trip.sheetFileId) : null;
+  const newFileId = insertFileRow(req.file, 'payroll_sheet', null, req.user.id);
+  withTransaction(db, () => {
+    db.prepare('UPDATE payroll_trips SET sheetFileId = ?, driverMiles = ?, driverFuelCents = ?, driverExpensesCents = ? WHERE id = ?')
+      .run(
+        newFileId,
+        payrollNum(totalMiles) ?? trip.driverMiles,
+        payrollNum(totalFuelCents) ?? trip.driverFuelCents,
+        payrollNum(expensesCents) ?? trip.driverExpensesCents,
+        trip.id,
+      );
+    if (trip.sheetFileId) db.prepare('DELETE FROM files WHERE id = ?').run(trip.sheetFileId);
+  });
+  if (oldFile) {
+    try { fs.unlinkSync(path.join(UPLOADS_DIR, oldFile.storedFilename)); } catch { /* already gone */ }
+  }
+  notifyAdmins('payroll', `${req.user.name} replaced his trip sheet photo`, trip.label || 'Payroll', 'payroll', trip.driverId);
+  res.json(serializePayrollTrip(db.prepare('SELECT * FROM payroll_trips WHERE id = ?').get(trip.id)));
+});
+
 driver.get('/payroll/trips', (req, res) => {
   const rows = db.prepare('SELECT * FROM payroll_trips WHERE driverId = ? ORDER BY createdAt DESC, id DESC').all(req.user.id);
   res.json(rows.map(serializePayrollTrip));
