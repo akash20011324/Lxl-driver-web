@@ -5926,6 +5926,10 @@ app.use('/otr-proxy', async (req, res) => {
         .join('');
     if (req.headers.origin) headers.origin = OTR_PORTAL_ORIGIN;
     const body = await readProxyBody(req);
+    const reqCookieNames = (req.headers.cookie || '')
+      .split(';')
+      .map((s) => s.split('=')[0].trim())
+      .filter(Boolean);
     const r = await fetch(OTR_PORTAL_ORIGIN + sub + qs, {
       method: req.method,
       headers,
@@ -5959,6 +5963,29 @@ app.use('/otr-proxy', async (req, res) => {
       res.append('set-cookie', rewritten);
     }
     const buf = Buffer.from(await r.arrayBuffer());
+    if (req.method === 'POST' || sub.startsWith('/Auth/') || sub.startsWith('/Home/')) {
+      let bodyInfo = '';
+      if (req.method === 'POST' && body) {
+        try {
+          const params = new URLSearchParams(body.toString('utf8'));
+          bodyInfo =
+            ' fields=' +
+            [...params.entries()].map(([k, v]) => k + ':' + v.length).join(',');
+        } catch {}
+      }
+      console.log(
+        '[OTR-PROXY]',
+        req.method,
+        sub,
+        '->',
+        r.status,
+        'loc=' + (r.headers.get('location') || '-'),
+        'setCookies=' + setCookies.map((c) => c.split('=')[0]).join(','),
+        'reqCookies=' + reqCookieNames.join(','),
+        bodyInfo,
+        'loginFailed=' + buf.toString('utf8').includes('Login Failed'),
+      );
+    }
     const ct = r.headers.get('content-type') || '';
     let out = buf;
     if (/text\/html|text\/css/.test(ct)) {
@@ -5968,7 +5995,7 @@ app.use('/otr-proxy', async (req, res) => {
         .join('/otr-proxy/' + otrProxyToken)
         .split(OTR_PORTAL_ORIGIN)
         .join('/otr-proxy/' + otrProxyToken)
-        .replace(/([\s"'=(])\/(?!\/)/g, '$1/otr-proxy/' + otrProxyToken + '/');
+        .replace(/([\s"'=(])\/(?!\/|>)/g, '$1/otr-proxy/' + otrProxyToken + '/');
       out = Buffer.from(text, 'utf8');
     }
     res.send(out);
