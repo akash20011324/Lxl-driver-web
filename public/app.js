@@ -1467,10 +1467,12 @@ function liveViewBusy(view, main) {
   if (view === 'cashflow' && cfOutlookPick) return true;
   if (view === 'loads' && state.editingLoadId) return true;
   if (view === 'factoring') {
-    // The OTR portal window is open: hold the swap off so the
-    // admin's work inside OTR is never wiped by a refresh.
-    const ov = document.getElementById('fxOtrOverlay');
-    if (ov && !ov.hidden) return true;
+    // The Create Invoice form is open with a load picked: hold the
+    // swap off so the admin's half-filled form is never wiped by a
+    // refresh. (The old OTR portal window is gone — removed
+    // 2026-12-01; OTR refuses its sign-in from this server.)
+    const invForm = document.getElementById('fxInvForm');
+    if (invForm && !invForm.hidden) return true;
   }
   if (view === 'ratecons') {
     if (state.rcOutlook) return true;
@@ -5845,8 +5847,8 @@ async function viewFactoring(main) {
   const fxInvField = (id, label, type, val) =>
     '<div style="flex:1;min-width:140px"><label class="small muted" for="' + id + '">' + label + '</label>' +
     '<input type="' + type + '" id="' + id + '" value="' + esc(val || '') + '" style="width:100%"></div>';
-  const fxInvCard = '<div class="card fx-card"><h2>Create Invoice — direct to OTR</h2>' +
-    '<p class="small muted">This is the working way to create an invoice — it talks to OTR’s own system directly, no sign-in window (OTR refuses window sign-ins that come from a server). Pick a load, add the broker’s MC number, and the invoice is created and submitted at OTR on the spot. The rate con and delivery BOL attach from the load’s own files right after.</p>' +
+  const fxInvCard = '<div class="card fx-card"><h2>Create Invoice</h2>' +
+    '<p class="small muted">Create and submit an invoice at OTR right here — no sign-in window. Pick a load, add the broker’s MC number, and the invoice goes in on the spot. The rate con and delivery BOL attach from the load’s own files right after.</p>' +
     (fxInvLoads.length
       ? '<div style="max-width:560px"><label class="small muted" for="fxInvLoad">Load</label>' +
         '<select id="fxInvLoad" style="width:100%"><option value="">Pick a load…</option>' +
@@ -5888,68 +5890,19 @@ async function viewFactoring(main) {
     '<p class="small muted">Synced with OTR Solutions — whatever OTR shows, shows here.</p>' +
     fxApiCard +
     fxInvCard +
-    '<div class="card fx-card"><div class="fx-create">' +
-    '<button type="button" class="btn btn-gold fx-create-btn" id="fxCreateBtn">Create Invoice</button>' +
-    '<p class="small muted fx-create-note">Opens OTR’s web portal in a window on this page. Right now OTR refuses sign-ins that arrive from this server, so the window cannot log in — use “Create Invoice — direct to OTR” above instead; it needs no window, and the invoice lands in the list below automatically.</p>' +
-    '</div></div>' +
     fxBrokerCard +
     (pkList.length ? '<div class="card fx-card"><h2>Paperwork packets — for new invoices</h2>' +
-    '<p class="small muted">OTR’s window can only take files from your computer. Download a load’s packet — only the rate con and the delivery BOL in one PDF, nothing else — then pick that one file in Add Paperwork.</p>' +
+    '<p class="small muted">For an invoice you create in OTR’s own app instead: download a load’s packet — only the rate con and the delivery BOL in one PDF, nothing else — then pick that one file in Add Paperwork there.</p>' +
     '<div class="fx-rows">' + pkRows + '</div></div>' : '') +
     '<div class="card fx-card"><h2>Factored invoices — synced from OTR</h2>' +
     (fxList.length ? '<div class="fx-rows">' + fxRows + '</div>' : '<p class="empty">No invoices yet — every invoice you submit at OTR lands here automatically with OTR’s live status.</p>') +
-    '</div>' +
-    '<div class="fx-otr-overlay" id="fxOtrOverlay" hidden>' +
-    '<div class="fx-otr-panel">' +
-    '<div class="fx-otr-head"><span class="fx-otr-title">OTR Solutions — Create Invoice</span>' +
-    '<span class="fx-otr-head-btns">' +
-    '<button type="button" class="btn btn-ghost btn-sm" id="fxOtrPopup">Open OTR portal in a new tab</button>' +
-    '<button type="button" class="btn btn-ghost btn-sm" id="fxOtrClose">Close</button>' +
-    '</span></div>' +
-    '<div class="fx-otr-loading" id="fxOtrLoading" hidden>Loading OTR’s portal…</div>' +
-    '<iframe class="fx-otr-frame" id="fxOtrFrame" width="100%" height="100%" title="OTR Solutions portal" allow="clipboard-write; camera; microphone" allowfullscreen></iframe>' +
-    '</div></div></div>';
-  // (app.otrsolutions.com), and NOT in a new browser tab. The portal
-  // sends X-Frame-Options: SAMEORIGIN (re-verified live 2026-11-30),
-  // so the frame loads it through this server's /otr-proxy, which
-  // strips the framing lock (the path is fetched fresh on first open
-  // — it changes whenever the server restarts). The frame src is
-  // assigned exactly once, while the overlay is visible at full
-  // size; closing and reopening never reloads it, so the admin's
-  // OTR session and in-progress invoice survive.
-  const overlay = main.querySelector('#fxOtrOverlay');
-  const frame = main.querySelector('#fxOtrFrame');
-  const loading = main.querySelector('#fxOtrLoading');
-  let fxOtrStarted = false;
-  frame.addEventListener('load', () => { if (fxOtrStarted) loading.hidden = true; });
-  main.querySelector('#fxCreateBtn').addEventListener('click', async () => {
-    overlay.hidden = false;
-    if (!fxOtrStarted) {
-      fxOtrStarted = true;
-      loading.hidden = false;
-      try {
-        const p = await api('/api/admin/otr-api/proxy-path');
-        frame.src = p.path;
-        // The portal's own load event can lag far behind its
-        // proxied subresources, long after the page inside is
-        // already usable — so also watch the frame document
-        // itself (same-origin through the proxy) and drop the
-        // loading strip as soon as it has real content.
-        const fxLoadWatch = setInterval(() => {
-          let has = false;
-          try { const d = frame.contentDocument; has = !!(d && d.body && d.body.children.length); } catch (e) {}
-          if (has || loading.hidden) { loading.hidden = true; clearInterval(fxLoadWatch); }
-        }, 500);
-        setTimeout(() => clearInterval(fxLoadWatch), 30000);
-      } catch (e) {
-        loading.textContent = 'Could not load OTR’s portal — please try again.';
-      }
-    }
-  });
-  main.querySelector('#fxOtrClose').addEventListener('click', () => { overlay.hidden = true; });
-  main.querySelector('#fxOtrPopup').addEventListener('click', () => {
-    window.open('https://portal.otrsolutions.com', 'otrPortal', 'width=1200,height=800,menubar=no,toolbar=no,location=yes,status=no,noopener');
-  });
+    '</div></div>';
+  // The old OTR portal window (button + overlay + /otr-proxy frame)
+  // was REMOVED from this page 2026-12-01: OTR refuses the window's
+  // sign-in from this server no matter what, and the owner kept
+  // hitting its dead "Login Failed!". Create Invoice is the API
+  // form above — the only create path on the page now. The server
+  // proxy code stays in place, unused, in case OTR ever relents.
   main.querySelectorAll('[data-fx-packet]').forEach(b => b.addEventListener('click', () => {
     downloadFileAction('/api/admin/factoring/' + b.dataset.fxPacket + '/packet', b.dataset.fxRef + '-paperwork.pdf');
   }));
