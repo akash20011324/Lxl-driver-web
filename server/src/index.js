@@ -5880,6 +5880,301 @@ admin.get('/otr-api/brokers', (req, res) => {
   res.json({ ok: true, brokers: rows.map((r) => r.broker) });
 });
 
+// --- OTR Create Invoice via API (owner, 2026-12-01) -----------------------
+// The embedded portal window can never sign in: OTR accepts the
+// owner's login from a real browser but refuses the identical login
+// when it arrives from this server (proven repeatedly — headers,
+// cookies and HTTP/2 all matched, still "Login Failed!"). So Create
+// Invoice goes through OTR's Carrier API instead, the route OTR
+// built for server systems: broker check -> POST /invoices (creates
+// AND submits; verified live on stage 2026-12-01: 201, invoiceId
+// returned, status Pending, schedule assigned) -> document upload.
+// The upload is the one piece OTR's stage sandbox refuses (a uniform
+// 500 for every request shape tried), so its result is reported to
+// the admin exactly as OTR answers it — never faked as sent.
+function ensureOtrInvoiceSchema() {
+  try {
+    const cols = db.prepare('PRAGMA table_info(loads)').all().map((c) => c.name);
+    if (!cols.includes('otrInvoiceId')) db.exec('ALTER TABLE loads ADD COLUMN otrInvoiceId TEXT');
+  } catch { /* loads table not ready yet */ }
+}
+ensureOtrInvoiceSchema();
+
+async function otrApiSend(method, path, jsonBody) {
+  const doCall = (t) =>
+    fetch(OTR_API.base + path, {
+      method,
+      headers: {
+        Authorization: 'Bearer ' + t,
+        'Ocp-Apim-Subscription-Key': OTR_API.key,
+        Accept: 'application/json',
+        ...(jsonBody !== undefined ? { 'Content-Type': 'application/json' } : {}),
+      },
+      body: jsonBody !== undefined ? JSON.stringify(jsonBody) : undefined,
+      signal: AbortSignal.timeout(30000),
+    });
+  let r = await doCall(await otrApiGetToken(false));
+  if (r.status === 401) r = await doCall(await otrApiGetToken(true));
+  return r;
+}
+
+async function otrApiUpload(formData) {
+  const doCall = (t) =>
+    fetch(OTR_API.base + '/documents/upload', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + t, 'Ocp-Apim-Subscription-Key': OTR_API.key, Accept: 'application/json' },
+      body: formData,
+      signal: AbortSignal.timeout(60000),
+    });
+  let r = await doCall(await otrApiGetToken(false));
+  if (r.status === 401) r = await doCall(await otrApiGetToken(true));
+  return r;
+}
+
+function otrClassifyDecision(message) {
+  const m = String(message || '');
+  if (/not approved|declined|do not factor/i.test(m)) return 'not_approved';
+  if (/call office|office review|requires office|contact the office|contact our office/i.test(m)) return 'call_office';
+  if (/approved/i.test(m)) return 'approved';
+  return 'unknown';
+}
+
+function factoringZip(location) {
+  const m = String(location || '').match(/\b(\d{5})(?:-\d{4})?\b\s*$/);
+  return m ? m[1] : null;
+}
+
+const OTR_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+// Prefill for the Create Invoice form: everything the portal already
+// knows about the load, so the admin only adds the broker's MC.
+admin.get('/otr-api/load-prefill/:loadId', (req, res) => {
+  const load = db.prepare('SELECT * FROM loads WHERE id = ?').get(req.params.loadId);
+  if (!load) return err(res, 404, 'Load not found');
+  const rc = factoringRateConFor(load);
+  const pickup = factoringCityState(load.pickupLocation);
+  const delivery = factoringCityState(load.deliveryLocation);
+  const digits = String(load.reference || '').replace(/\D/g, '');
+  const bols = db
+    .prepare("SELECT * FROM documents WHERE loadId = ? AND kind = 'delivery_bol' ORDER BY id")
+    .all(load.id)
+    .map((d) => {
+      const f = getFileRow(d.fileId);
+      return f ? { documentId: d.id, name: f.originalFilename || 'Delivery BOL' } : null;
+    })
+    .filter(Boolean);
+  const rcFile = rc && rc.fileId ? getFileRow(rc.fileId) : null;
+  res.json({
+    ok: true,
+    loadId: load.id,
+    reference: load.reference,
+    factoringStatus: load.factoringStatus || 'not_submitted',
+    otrInvoiceId: load.otrInvoiceId || null,
+    broker: rc ? (rc.broker ?? null) : null,
+    invoiceNo: digits,
+    poNumber: digits,
+    amountDollars: rc && rc.rateCents != null ? (rc.rateCents / 100).toFixed(2) : '',
+    invoiceDate: new Date().toISOString().slice(0, 10),
+    shipDate: (rc && rc.pickupDate) || String(load.pickupAt || '').slice(0, 10) || '',
+    deliveryDate: (rc && rc.deliveryDate) || String(load.deliveryAt || '').slice(0, 10) || '',
+    fromCity: pickup.city || '',
+    fromState: (rc && rc.pickupState) || pickup.state || '',
+    fromZip: factoringZip(load.pickupLocation) || '',
+    toCity: delivery.city || '',
+    toState: (rc && rc.deliveryState) || delivery.state || '',
+    toZip: factoringZip(load.deliveryLocation) || '',
+    rateCon: rcFile ? { name: rcFile.originalFilename || 'Rate confirmation' } : null,
+    deliveryBols: bols,
+  });
+});
+
+// Create + submit the invoice at OTR for a load. Runs OTR's broker
+// check first and refuses outright when OTR says Not Approved (OTR
+// itself would fail the submit with a 402; the admin hears it here
+// in plain words instead).
+admin.post('/otr-api/invoices', async (req, res) => {
+  if (!otrApiConfigured()) return res.status(503).json({ ok: false, error: 'OTR API is not configured on the server' });
+  const b = req.body || {};
+  const load = db.prepare('SELECT * FROM loads WHERE id = ?').get(Number(b.loadId));
+  if (!load) return err(res, 404, 'Load not found');
+  if (!['not_submitted', 'queued'].includes(load.factoringStatus || 'not_submitted'))
+    return err(res, 409, 'This load already has an OTR invoice (status: ' + (load.factoringStatus || 'not_submitted') + ').');
+  const brokerMc = String(b.brokerMc || '').replace(/\D/g, '');
+  if (brokerMc.length < 4 || brokerMc.length > 10) return err(res, 400, 'Enter the broker’s MC number (4–10 digits).');
+  const invoiceNo = String(b.invoiceNo || '').trim();
+  const poNumber = String(b.poNumber || '').trim();
+  if (!invoiceNo || !poNumber) return err(res, 400, 'Invoice number and PO number are both required by OTR.');
+  const amount = Number(b.amountDollars);
+  if (!isFinite(amount) || amount <= 0) return err(res, 400, 'Enter the invoice amount in dollars.');
+  const invoiceDate = String(b.invoiceDate || '');
+  const shipDate = String(b.shipDate || '');
+  const deliveryDate = String(b.deliveryDate || '');
+  if (!OTR_DATE_RE.test(invoiceDate)) return err(res, 400, 'Pick the invoice date.');
+  if (shipDate && !OTR_DATE_RE.test(shipDate)) return err(res, 400, 'Ship date must be a date.');
+  if (deliveryDate && !OTR_DATE_RE.test(deliveryDate)) return err(res, 400, 'Delivery date must be a date.');
+  if (shipDate && deliveryDate && deliveryDate < shipDate) return err(res, 400, 'Delivery date cannot be before the ship date.');
+  const lane = {
+    FromCity: String(b.fromCity || '').trim(),
+    FromState: String(b.fromState || '').trim().toUpperCase(),
+    FromZip: String(b.fromZip || '').trim(),
+    ToCity: String(b.toCity || '').trim(),
+    ToState: String(b.toState || '').trim().toUpperCase(),
+    ToZip: String(b.toZip || '').trim(),
+  };
+  if (!lane.FromCity || !lane.FromState || !lane.FromZip || !lane.ToCity || !lane.ToState || !lane.ToZip)
+    return err(res, 400, 'OTR needs the full lane: pickup and delivery city, state and ZIP.');
+  try {
+    // Broker check first — OTR's own gate.
+    let decision = 'no_decision';
+    let decisionMessage = '';
+    const bc = await otrApiCall('/broker-check?brokerMc=' + encodeURIComponent(brokerMc));
+    if (bc.status === 200) {
+      const bd = await bc.json().catch(() => null);
+      decisionMessage = (bd && bd.message) || '';
+      decision = otrClassifyDecision(decisionMessage);
+      if (decision === 'not_approved')
+        return res.status(422).json({
+          ok: false,
+          error: 'OTR says this broker is Not Approved — the invoice was NOT sent. ' + decisionMessage,
+          decision,
+          stage: otrApiStage(),
+        });
+    }
+    const payload = {
+      InvoiceNo: invoiceNo,
+      BrokerMC: brokerMc,
+      PoNumber: poNumber,
+      InvoiceAmount: Math.round(amount * 100) / 100,
+      InvoiceDate: invoiceDate,
+      ...(shipDate ? { ShipDate: shipDate } : {}),
+      ...(deliveryDate ? { DeliveryDate: deliveryDate } : {}),
+      ...lane,
+    };
+    const r = await otrApiSend('POST', '/invoices', payload);
+    const data = await r.json().catch(() => null);
+    if (!r.ok || !data || !data.invoiceId) {
+      const msg = (data && (data.Message || data.message)) || 'OTR refused the invoice (' + r.status + ')';
+      return res.status(502).json({ ok: false, error: msg, decision, stage: otrApiStage() });
+    }
+    db.prepare('UPDATE loads SET otrInvoiceId = ? WHERE id = ?').run(String(data.invoiceId), load.id);
+    const updated = applyFactoringStatus(load, 'submitted', 'Inv ' + invoiceNo);
+    notifyAdmins(
+      'factoring',
+      load.reference + ' invoice created at OTR',
+      (data.brokerName || 'Broker MC ' + brokerMc) +
+        ' · $' +
+        (Math.round(amount * 100) / 100).toLocaleString('en-US', { minimumFractionDigits: 2 }) +
+        ' — OTR invoice #' +
+        data.invoiceId +
+        (otrApiStage() ? ' (stage test system)' : ''),
+      'ratecons',
+      load.id,
+    );
+    res.json({
+      ok: true,
+      invoiceId: data.invoiceId,
+      invoiceNo: data.invoiceNo || invoiceNo,
+      brokerName: data.brokerName || null,
+      decision,
+      decisionMessage,
+      stage: otrApiStage(),
+      factoring: serializeFactoringLoad(updated),
+    });
+  } catch (e) {
+    res.status(e.status || 502).json({ ok: false, error: e.message || 'OTR invoice creation failed' });
+  }
+});
+
+// One portal file as a PDF buffer for OTR (PDF only): PDFs pass
+// through page-for-page; a photo becomes one fitted Letter page —
+// the same treatment as the paperwork packet.
+async function otrFileAsPdf(fileRow) {
+  const buf = fs.readFileSync(path.join(UPLOADS_DIR, fileRow.storedFilename));
+  const mime = String(fileRow.mimeType || '').toLowerCase();
+  if (mime === 'application/pdf' || buf.subarray(0, 4).toString('latin1') === '%PDF') return buf;
+  if (mime === 'image/jpeg' || mime === 'image/png') {
+    const out = await PDFDocument.create();
+    const img = mime === 'image/png' ? await out.embedPng(buf) : await out.embedJpg(buf);
+    const page = out.addPage([612, 792]);
+    const margin = 36;
+    const scale = Math.min((612 - margin * 2) / img.width, (792 - margin * 2) / img.height, 1);
+    const w = img.width * scale;
+    const h = img.height * scale;
+    page.drawImage(img, { x: (612 - w) / 2, y: (792 - h) / 2, width: w, height: h });
+    return Buffer.from(await out.save());
+  }
+  throw new Error('That file is not a PDF or a photo — OTR only takes PDFs.');
+}
+
+// Attach one of the load's own files to an OTR invoice: kind 'rc'
+// (docType 3, rate confirmation) or 'document' with a documents-row
+// id (docType 1, proof of delivery). OTR's answer is returned as-is.
+admin.post('/otr-api/invoices/:invoiceId/attach', async (req, res) => {
+  if (!otrApiConfigured()) return res.status(503).json({ ok: false, error: 'OTR API is not configured on the server' });
+  const b = req.body || {};
+  let fileRow = null;
+  let docType = 0;
+  let label = '';
+  if (b.kind === 'rc') {
+    const load = db.prepare('SELECT * FROM loads WHERE id = ?').get(Number(b.loadId));
+    if (!load) return err(res, 404, 'Load not found');
+    const rc = factoringRateConFor(load);
+    if (!rc || !rc.fileId) return err(res, 400, 'This load has no rate confirmation file.');
+    fileRow = getFileRow(rc.fileId);
+    docType = 3;
+    label = 'Rate confirmation';
+  } else if (b.kind === 'document') {
+    const doc = db.prepare('SELECT * FROM documents WHERE id = ?').get(Number(b.documentId));
+    if (!doc) return err(res, 404, 'Document not found');
+    fileRow = getFileRow(doc.fileId);
+    docType = 1;
+    label = 'Delivery BOL';
+  } else {
+    return err(res, 400, 'Say which file to send: the rate confirmation or a delivery BOL.');
+  }
+  if (!fileRow) return err(res, 400, 'That file is missing from the portal.');
+  try {
+    const pdf = await otrFileAsPdf(fileRow);
+    const fd = new FormData();
+    fd.append('invoiceId', String(req.params.invoiceId));
+    fd.append('invoiceDocType', String(docType));
+    fd.append('file', new Blob([pdf], { type: 'application/pdf' }), (fileRow.originalFilename || label).replace(/\.pdf$/i, '') + '.pdf');
+    const r = await otrApiUpload(fd);
+    const data = await r.json().catch(() => null);
+    const message =
+      (data && (data.Message || data.message)) || (r.ok ? label + ' sent to OTR.' : 'OTR refused the upload (' + r.status + ').');
+    res.json({ ok: r.ok, status: r.status, label, message, stage: otrApiStage() });
+  } catch (e) {
+    res.status(502).json({ ok: false, error: e.message || 'Upload to OTR failed' });
+  }
+});
+
+// Live status of an OTR invoice; when a loadId rides along and OTR
+// has moved the invoice forward, mirror it (never backwards).
+admin.get('/otr-api/invoices/:invoiceId', async (req, res) => {
+  if (!otrApiConfigured()) return res.status(503).json({ ok: false, error: 'OTR API is not configured on the server' });
+  try {
+    const r = await otrApiCall('/invoices/' + encodeURIComponent(req.params.invoiceId));
+    const data = await r.json().catch(() => null);
+    if (!r.ok || !data || !data.invoice)
+      return res.status(502).json({ ok: false, error: 'OTR did not return that invoice (' + r.status + ')' });
+    const otrStatus = String(data.invoice.Status || '');
+    let mapped = null;
+    if (/paid/i.test(otrStatus)) mapped = 'paid';
+    else if (/approved|purchased/i.test(otrStatus)) mapped = 'purchased';
+    else if (/pending|submitted|review/i.test(otrStatus)) mapped = 'submitted';
+    const loadId = Number(req.query.loadId);
+    if (loadId && mapped) {
+      const load = db.prepare('SELECT * FROM loads WHERE id = ?').get(loadId);
+      const rank = { not_submitted: 0, queued: 1, submitted: 2, purchased: 3, paid: 4 };
+      if (load && (rank[mapped] || 0) > (rank[load.factoringStatus] || 0)) applyFactoringStatus(load, mapped, undefined);
+    }
+    res.json({ ok: true, otrStatus, mappedStatus: mapped, stage: otrApiStage(), invoice: data.invoice });
+  } catch (e) {
+    res.status(e.status || 502).json({ ok: false, error: e.message || 'OTR invoice lookup failed' });
+  }
+});
+
 // --- OTR portal window proxy (owner, 2026-11-30) --------------------------
 // Create Invoice must show OTR's web PORTAL (portal.otrsolutions.com)
 // in the small on-page window — not the OTR app, not a new tab. The
