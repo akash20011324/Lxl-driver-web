@@ -5737,6 +5737,27 @@ admin.post('/factoring/:loadId/status', (req, res) => {
   res.json(serializeFactoringLoad(applyFactoringStatus(load, status, otrReference)));
 });
 
+// Delete invoice (owner, 2026-12-02): removes the load's invoice from
+// the portal and resets the load to not_submitted so it can be
+// invoiced again — the owner asked for this after test-submitting a
+// real invoice on production. OTR's Carrier API has NO invoice
+// delete/cancel endpoint (verified on stage 2026-12-02: DELETE
+// /invoices/{id}, POST /invoices/{id}/delete and /cancel all 404),
+// so this is a portal-side removal only; nothing is deleted at OTR.
+// Paid invoices are locked — the money already moved and the record
+// must stand. The status reset rings the admin bell through
+// applyFactoringStatus like every other status change.
+admin.post('/factoring/:loadId/delete-invoice', (req, res) => {
+  const load = db.prepare('SELECT * FROM loads WHERE id = ?').get(req.params.loadId);
+  if (!load) return err(res, 404, 'Load not found');
+  const cur = FACTORING_STATUSES.includes(load.factoringStatus) ? load.factoringStatus : 'not_submitted';
+  if (cur === 'not_submitted') return err(res, 400, 'This load has no invoice to delete.');
+  if (cur === 'paid')
+    return err(res, 400, 'This invoice is already PAID at OTR — it cannot be deleted. If it was paid in error, talk to OTR.');
+  db.prepare('UPDATE loads SET otrInvoiceId = NULL, otrPaymentMethod = NULL WHERE id = ?').run(load.id);
+  res.json(serializeFactoringLoad(applyFactoringStatus(load, 'not_submitted', null)));
+});
+
 // --- Paperwork packet (owner, 2026-11-24; contents rule 2026-11-28) ------
 // One click downloads ONE PDF for an OTR invoice holding ONLY the
 // load's rate confirmation and its delivery BOL, in that order.

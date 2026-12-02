@@ -5796,6 +5796,7 @@ async function viewFactoring(main) {
       '<span class="pill' + (meta.pill ? ' ' + meta.pill : '') + '">' + meta.label + '</span>' +
       (f.otrReference ? '<span class="fx-when">OTR ref: ' + esc(f.otrReference) + '</span>' : '') +
       (f.submittedAt ? '<span class="fx-when">' + fmtDateOnly(f.submittedAt) + '</span>' : '') +
+      (f.factoringStatus !== 'paid' ? '<button type="button" class="btn btn-ghost btn-sm" data-fx-del="' + f.loadId + '" data-fx-del-ref="' + esc(f.reference) + '">Delete invoice</button>' : '') +
       '</div>';
   }).join('');
   // Paperwork packets were REMOVED at the owner's direction on
@@ -5897,6 +5898,24 @@ async function viewFactoring(main) {
   // owner's direction on 2026-12-01: OTR never lets it sign in from
   // this server, and the direct API form above is the Create Invoice
   // path now. The server's /otr-proxy stays in place, unused.
+  // Delete invoice (owner, 2026-12-02): resets the load to
+  // not_submitted so it can be invoiced again. Portal-side only —
+  // OTR's API has no invoice delete; the confirm says so plainly.
+  main.querySelectorAll('[data-fx-del]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const ref = btn.dataset.fxDelRef;
+      if (!window.confirm('Delete the invoice for ' + ref + ' from the portal?\n\nThe load goes back to "not submitted" so you can create the invoice again.\n\nThis does NOT delete anything inside OTR — OTR has no delete for invoices. If OTR is actually holding this invoice, they have to void it.')) return;
+      btn.disabled = true;
+      try {
+        await api('/api/admin/factoring/' + btn.dataset.fxDel + '/delete-invoice', { method: 'POST' });
+        toast('Invoice deleted for ' + ref + ' — the load can be invoiced again.', 'ok');
+        await viewFactoring(main);
+      } catch (e) {
+        btn.disabled = false;
+        showError(e);
+      }
+    });
+  });
   // Create Invoice (API) wiring: prefill on load pick, MC check,
   // create + submit, then the ticked paperwork attaches automatically.
   const fxInvLoadSel = main.querySelector('#fxInvLoad');
