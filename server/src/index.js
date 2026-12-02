@@ -5955,7 +5955,7 @@ admin.get('/otr-api/broker-check', async (req, res) => {
       });
     }
     const data = await r.json().catch(() => null);
-    const message = (data && data.message) || '';
+    const message = otrBrokerMessage(data);
     if (!r.ok) return res.status(502).json({ ok: false, error: message || 'OTR broker check failed (' + r.status + ')' });
     let decision = 'unknown';
     if (/not approved|declined|do not factor/i.test(message)) decision = 'not_approved';
@@ -6061,6 +6061,18 @@ async function otrApiUpload(formData) {
   return r;
 }
 
+// OTR's broker-check answer shape differs by environment: the stage
+// test system returns { message: "Approved..." } while production
+// returns { status: "APPROVED" } (verified live 2026-12-02, MC 157673
+// -> {"status":"APPROVED"}). Read both, normalizing status underscores
+// so the classifier below sees the same words either way.
+function otrBrokerMessage(data) {
+  if (!data) return '';
+  if (data.message) return String(data.message);
+  if (data.status) return String(data.status).replace(/_/g, ' ');
+  return '';
+}
+
 function otrClassifyDecision(message) {
   const m = String(message || '');
   if (/not approved|declined|do not factor/i.test(m)) return 'not_approved';
@@ -6162,7 +6174,7 @@ admin.post('/otr-api/invoices', async (req, res) => {
     const bc = await otrApiCall('/broker-check?brokerMc=' + encodeURIComponent(brokerMc));
     if (bc.status === 200) {
       const bd = await bc.json().catch(() => null);
-      decisionMessage = (bd && bd.message) || '';
+      decisionMessage = otrBrokerMessage(bd);
       decision = otrClassifyDecision(decisionMessage);
       // The Not Approved block applies only to OTR's REAL answer —
       // on the stage test system the verdict is test data and must
