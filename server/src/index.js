@@ -5680,7 +5680,8 @@ admin.post('/factoring/:loadId/submit', (req, res) => {
 // never queued/submitted here. An undefined otrReference keeps the
 // stored one; any other value is trimmed (max 80 chars) and an empty
 // result clears it. Returns the updated load row.
-function applyFactoringStatus(load, status, otrReference) {
+function applyFactoringStatus(load, status, otrReference, opts) {
+  const prevStatus = FACTORING_STATUSES.includes(load.factoringStatus) ? load.factoringStatus : 'not_submitted';
   const ref =
     otrReference === undefined
       ? (load.factoringOtrReference ?? null)
@@ -5694,7 +5695,35 @@ function applyFactoringStatus(load, status, otrReference) {
     ref,
     load.id,
   );
-  return db.prepare('SELECT * FROM loads WHERE id = ?').get(load.id);
+  const updated = db.prepare('SELECT * FROM loads WHERE id = ?').get(load.id);
+  // Owner's rule (2026-12-02): notifications ON for everything —
+  // whenever a factoring status actually changes, the admin bell
+  // rings, even when a background sync or the live invoice mirror
+  // moved it. Only a real change notifies; re-writing the same
+  // status stays silent, so the 10-minute sync cannot spam the bell.
+  // Callers that send their own richer bell (Create Invoice) pass
+  // { silent: true }.
+  if (prevStatus !== status && !(opts && opts.silent)) {
+    let detail = '';
+    try {
+      const rc = factoringRateConFor(load);
+      if (rc && rc.broker) detail = rc.broker;
+      if (rc && rc.rateCents != null)
+        detail +=
+          (detail ? ' · ' : '') +
+          '$' +
+          (rc.rateCents / 100).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    } catch { /* broker detail is decoration only */ }
+    if (updated.factoringOtrReference) detail += (detail ? ' · ' : '') + updated.factoringOtrReference;
+    notifyAdmins(
+      'factoring',
+      load.reference + ' factoring: ' + prevStatus + ' → ' + status,
+      detail || 'Factoring status changed',
+      'ratecons',
+      load.id,
+    );
+  }
+  return updated;
 }
 
 // Manual status upkeep until the OTR API sync replaces it: set the
@@ -5791,8 +5820,10 @@ admin.get('/factoring/:loadId/packet', async (req, res) => {
 // shared secret in the "x-otr-sync-secret" header, compared in
 // constant time. When OTR_SYNC_SECRET is not set on the server the
 // routes answer 503 to everything — the sync stays off until the
-// secret is configured. Sync writes deliberately raise NO admin bell:
-// the sync runs every few minutes and would spam it.
+// secret is configured. Sync writes raise the admin bell whenever a
+// load's factoring status actually changes (owner's rule, 2026-12-02:
+// notifications on for everything, even factoring); unchanged
+// re-writes stay silent — see applyFactoringStatus.
 function otrSyncGuard(req, res, next) {
   const expected = process.env.OTR_SYNC_SECRET;
   if (!expected) return res.status(503).json({ ok: false, error: 'sync not configured' });
@@ -6204,7 +6235,7 @@ admin.post('/otr-api/invoices', async (req, res) => {
       return res.status(502).json({ ok: false, error: msg, decision, stage: otrApiStage() });
     }
     db.prepare('UPDATE loads SET otrInvoiceId = ?, otrPaymentMethod = ? WHERE id = ?').run(String(data.invoiceId), paymentMethod, load.id);
-    const updated = applyFactoringStatus(load, 'submitted', 'Inv ' + invoiceNo);
+    const updated = applyFactoringStatus(load, 'submitted', 'Inv ' + invoiceNo, { silent: true });
     notifyAdmins(
       'factoring',
       load.reference + ' invoice created at OTR',
