@@ -5796,7 +5796,7 @@ async function viewFactoring(main) {
       '<span class="pill' + (meta.pill ? ' ' + meta.pill : '') + '">' + meta.label + '</span>' +
       (f.otrReference ? '<span class="fx-when">OTR ref: ' + esc(f.otrReference) + '</span>' : '') +
       (f.submittedAt ? '<span class="fx-when">' + fmtDateOnly(f.submittedAt) + '</span>' : '') +
-      (f.factoringStatus !== 'paid' ? '<button type="button" class="btn btn-ghost btn-sm" data-fx-del="' + f.loadId + '" data-fx-del-ref="' + esc(f.reference) + '">Delete invoice</button>' : '') +
+      (f.factoringStatus !== 'paid' ? '<button type="button" class="btn btn-danger btn-sm" data-fx-del="' + f.loadId + '" data-fx-del-ref="' + esc(f.reference) + '">Delete invoice</button>' : '') +
       '</div>';
   }).join('');
   // Paperwork packets were REMOVED at the owner's direction on
