@@ -10130,6 +10130,18 @@ function extractRcLoadFields(text, subject) {
       || (/confirmation/i.test(subject) ? subject.match(/\b(\d{6,10}(?:-\d{1,3})?)\b/) : null);
     if (sm) loadRef = sm[1].toUpperCase();
   }
+  if (!loadRef) {
+    // Last resort, only when every pass above found nothing: some
+    // brokers (Best Bay) print an ID-style label and its value on
+    // separate lines with no colon or "#" — "Shipment ID" then
+    // "31413-17161" — which the labeled pass can never see because
+    // it requires a ":" / "#". Accept the value on the same line or
+    // the next one, punctuation optional; same rule as above, the
+    // first capture containing a digit wins.
+    for (const m of all.matchAll(/(?:shipment|load|order|booking|reference)\s*(?:#\s*)?id\s*[:#]?\s*([A-Z0-9][A-Z0-9-]{4,20})/gi)) {
+      if (/\d/.test(m[1])) { loadRef = m[1].toUpperCase(); break; }
+    }
+  }
   const truck = all.match(/(?:truck|tractor)\s*(?:#|no\.?|number|unit)?\s*[:#]?\s*(\d{3,5})\b/i);
   const trailer = all.match(/trailer\s*(?:#|no\.?|number|unit)?\s*[:#]?\s*(\d{3,5})\b/i);
   const places = extractRcPlaces(text || '', subject || '');
