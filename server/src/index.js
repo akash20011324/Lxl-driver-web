@@ -4169,7 +4169,11 @@ admin.post('/loads/:id/edit', (req, res) => {
 // message id), and every automatic creation path — createRateCon,
 // findOrCreateLoadFromRc and the daily import — refuses a
 // tombstoned reference or fingerprint. A tombstone is removed only
-// by hand, on the owner's word.
+// by hand, on the owner's word — and the owner's own manual upload
+// IS that word (owner, 2026-12-04): the two manual admin upload
+// routes pass { manual: true } and clear the matching tombstone so
+// his re-upload goes through, while the daily import and every
+// other automatic path never pass it and stay blocked.
 function ensureDeletedRefsTable() {
   db.prepare(
     `CREATE TABLE IF NOT EXISTS deleted_load_refs (
@@ -4206,6 +4210,28 @@ function isTombstoned({ reference, fileHash, outlookMessageId }) {
     console.error('tombstone check failed', e);
   }
   return false;
+}
+function tombstoneClear({ reference, fileHash, outlookMessageId }) {
+  // Manual admin re-upload ONLY (owner, 2026-12-04): the owner
+  // deleted this rate confirmation, so AUTOMATIC paths stay blocked
+  // — but when the owner himself uploads the file again by hand,
+  // that is his explicit decision to bring it back, so the matching
+  // tombstone rows are removed and the upload proceeds. Deletes
+  // every row matching ANY of the given keys: the delete flows
+  // store reference + file hash + Outlook message id together on
+  // one row, so clearing by one key lifts the whole block for that
+  // paperwork. Callers on automatic paths must NEVER call this.
+  try {
+    ensureDeletedRefsTable();
+    if (fileHash) db.prepare('DELETE FROM deleted_load_refs WHERE fileHash = ?').run(fileHash);
+    if (outlookMessageId) db.prepare('DELETE FROM deleted_load_refs WHERE outlookMessageId = ?').run(outlookMessageId);
+    if (reference) {
+      const bare = String(reference).replace(/^LXL-/i, '');
+      db.prepare('DELETE FROM deleted_load_refs WHERE bareRef = ? OR reference = ?').run(bare, reference);
+    }
+  } catch (e) {
+    console.error('tombstone clear failed', e);
+  }
 }
 // Deletes a load with exactly the cleanup the load-delete route
 // has always done (documents + their file rows, deadhead legs,
@@ -9494,7 +9520,7 @@ async function backfillDocDates() {
   } catch (e) { console.error('doc dates recheck failed', e); }
 }
 
-async function createRateCon({ loadId, reference, pickupState, deliveryState, pickupDate, deliveryDate, broker, rateCents, fileBuffer, fileName, mimeType, subject }) {
+async function createRateCon({ loadId, reference, pickupState, deliveryState, pickupDate, deliveryDate, broker, rateCents, fileBuffer, fileName, mimeType, subject, manual = false }) {
   // No duplicates, ever: the same file (by sha256 fingerprint) is the
   // same rate confirmation, whichever mailbox or upload it came from.
   const fileHash = fileBuffer ? crypto.createHash('sha256').update(fileBuffer).digest('hex') : null;
@@ -9531,8 +9557,16 @@ async function createRateCon({ loadId, reference, pickupState, deliveryState, pi
   // tombstone blocks re-creation — unless this rate con is being
   // attached to a load that exists right now, which means the
   // admin deliberately has this load and wants the paperwork on it.
-  if (!load && (isTombstoned({ reference: ref }) || (fileHash && isTombstoned({ fileHash }))))
-    throw Object.assign(new Error('This load was deleted in the portal (cancelled) — deleted loads and rate confirmations stay deleted'), { status: 400 });
+  if (!load && (isTombstoned({ reference: ref }) || (fileHash && isTombstoned({ fileHash })))) {
+    // Manual admin upload (owner, 2026-12-04): the owner's own
+    // re-upload of a deleted rate confirmation is his explicit
+    // decision to bring it back — clear the matching tombstone and
+    // proceed. Automatic paths never pass `manual` and stay blocked
+    // exactly as before.
+    if (!manual)
+      throw Object.assign(new Error('This load was deleted in the portal (cancelled) — deleted loads and rate confirmations stay deleted'), { status: 400 });
+    tombstoneClear({ reference: ref, fileHash });
+  }
   const pState = pickupState || (load && stateFromAddress(load.pickupLocation)) || detected.pickupState || null;
   const dState = deliveryState || (load && stateFromAddress(load.deliveryLocation)) || detected.deliveryState || null;
   const pDate = pickupDate || (load && dateInZone(load.pickupAt, load.pickupTimezone)) || detected.pickupDate || null;
@@ -9611,11 +9645,11 @@ admin.post('/rate-confirmations', upload.single('file'), async (req, res) => {
     let useLoadId = loadId || null;
     let auto = null;
     if (!useLoadId && fileBuffer) {
-      auto = await findOrCreateLoadFromRc(fileBuffer, undefined, { pickupCity, pickupState, pickupZip, deliveryCity, deliveryState, deliveryZip }, fileName);
+      auto = await findOrCreateLoadFromRc(fileBuffer, undefined, { pickupCity, pickupState, pickupZip, deliveryCity, deliveryState, deliveryZip }, fileName, { manual: true });
       if (auto.duplicateRc) return res.status(201).json({ ...serializeRateCon(auto.duplicateRc), duplicate: true });
       useLoadId = auto.load.id;
     }
-    const rc = await createRateCon({ loadId: useLoadId, reference, pickupState, deliveryState, pickupDate, deliveryDate, broker, rateCents, fileBuffer, fileName, mimeType });
+    const rc = await createRateCon({ loadId: useLoadId, reference, pickupState, deliveryState, pickupDate, deliveryDate, broker, rateCents, fileBuffer, fileName, mimeType, manual: true });
     res.status(201).json(auto ? { ...rc, loadCreated: auto.created, loadUnassigned: !!auto.unassigned, loadReference: auto.load.reference, loadRoute: auto.load.pickupLocation + ' → ' + auto.load.deliveryLocation } : rc);
   } catch (e) {
     if (req.file) {
@@ -10697,14 +10731,20 @@ function maybeRunDailyRcImport() {
 // simply attaches to it. Auto-assign rule (owner, 2026-11-19): if
 // the RC names no driver and no truck/trailer number, the load is
 // created UNASSIGNED and the admins are notified to assign it.
-async function findOrCreateLoadFromRc(fileBuffer, subject, routeOverride, fileName) {
+async function findOrCreateLoadFromRc(fileBuffer, subject, routeOverride, fileName, { manual = false } = {}) {
   const fileHash = crypto.createHash('sha256').update(fileBuffer).digest('hex');
   const dup = db.prepare('SELECT * FROM rate_confirmations WHERE fileHash = ?').get(fileHash);
   if (dup) return { duplicateRc: dup };
   // Portal-deleted paperwork (owner, 2026-12-01) never recreates
   // its load — see the tombstone block at the load-delete route.
-  if (isTombstoned({ fileHash }))
-    throw Object.assign(new Error('This rate confirmation was deleted in the portal (load cancelled) — it stays deleted'), { status: 400 });
+  // Manual admin upload (owner, 2026-12-04): the owner's own
+  // re-upload clears the tombstone instead (see tombstoneClear);
+  // automatic paths never pass `manual` and stay blocked.
+  if (isTombstoned({ fileHash })) {
+    if (!manual)
+      throw Object.assign(new Error('This rate confirmation was deleted in the portal (load cancelled) — it stays deleted'), { status: 400 });
+    tombstoneClear({ fileHash });
+  }
   const text = await extractFileText(fileBuffer).catch((e) => { console.error('rc text extraction failed', e); return ''; });
   // Nothing readable at all (owner, 2026-12-04: "the system is not
   // reading nothing when I click upload"): say THAT, naming the file,
@@ -10715,10 +10755,10 @@ async function findOrCreateLoadFromRc(fileBuffer, subject, routeOverride, fileNa
     throw Object.assign(new Error(`The system could not read any text from ${fileName ? '"' + fileName + '"' : 'this file'} — it looks like a scanned image or photo that could not be read, and nothing was uploaded. Pick the load above and upload again to file it on that load, or use a clearer copy of the rate confirmation.`), { status: 400 });
   const f = extractRcLoadFields(text || '', subject || '');
   // Admin route correction (owner, 2026-11-25): the upload form's
-  // pickup/delivery city, state and ZIP boxes — filled only when the
-  // admin actually changed them from what was read — win over the
-  // parsed places when the load is created. An existing load is
-  // returned untouched above/below; this only shapes a NEW load.
+  // pickup/delivery city, state and ZIP boxes — the form sends every
+  // non-empty box (owner, 2026-12-04) — win over the parsed places
+  // when the load is created. An existing load is returned untouched
+  // above/below; this only shapes a NEW load.
   if (routeOverride && f.places && f.places.length >= 2) {
     const cleanCity = (v) => String(v || '').trim().slice(0, 60);
     const cleanState = (v) => { const s = String(v || '').toUpperCase().replace(/[^A-Z]/g, '').slice(0, 2); return s.length === 2 ? s : ''; };
@@ -10734,8 +10774,14 @@ async function findOrCreateLoadFromRc(fileBuffer, subject, routeOverride, fileNa
   }
   const ref = f.lxlRef || (f.loadRef ? lxlLoadRef(f.loadRef) : null);
   if (!ref) throw Object.assign(new Error('No load number could be read from this rate confirmation — pick the load manually.'), { status: 400 });
-  if (isTombstoned({ reference: ref }))
-    throw Object.assign(new Error('Load ' + ref + ' was deleted in the portal (cancelled) — it stays deleted'), { status: 400 });
+  if (isTombstoned({ reference: ref })) {
+    // Manual admin upload (owner, 2026-12-04): same rule as the
+    // file-hash check above — the owner's own re-upload clears the
+    // tombstone; automatic paths stay blocked.
+    if (!manual)
+      throw Object.assign(new Error('Load ' + ref + ' was deleted in the portal (cancelled) — it stays deleted'), { status: 400 });
+    tombstoneClear({ reference: ref });
+  }
   let load = db.prepare('SELECT * FROM loads WHERE reference = ?').get(ref);
   if (!load && f.loadRef) load = db.prepare('SELECT * FROM loads WHERE reference = ?').get(f.loadRef);
   if (load) return { load, created: false };
@@ -10771,7 +10817,7 @@ async function findOrCreateLoadFromRc(fileBuffer, subject, routeOverride, fileNa
 
 admin.post('/rate-confirmations/from-outlook', async (req, res) => {
   try {
-    const { loadId, messageId, attachmentId, subject, broker, pickupCity, pickupState, pickupZip, deliveryCity, deliveryState, deliveryZip } = req.body || {};
+    const { loadId, messageId, attachmentId, subject, broker, reference, pickupCity, pickupState, pickupZip, deliveryCity, deliveryState, deliveryZip, pickupDate, deliveryDate } = req.body || {};
     if (!messageId || !attachmentId)
       return err(res, 400, 'messageId and attachmentId are required');
     const user = getUserById(req.user.id);
@@ -10787,11 +10833,11 @@ admin.post('/rate-confirmations/from-outlook', async (req, res) => {
     let useLoadId = loadId ? Number(loadId) : null;
     let auto = null;
     if (!useLoadId) {
-      auto = await findOrCreateLoadFromRc(fileBuffer, subject, { pickupCity, pickupState, pickupZip, deliveryCity, deliveryState, deliveryZip }, att.name || 'rate-confirmation.pdf');
+      auto = await findOrCreateLoadFromRc(fileBuffer, subject, { pickupCity, pickupState, pickupZip, deliveryCity, deliveryState, deliveryZip }, att.name || 'rate-confirmation.pdf', { manual: true });
       if (auto.duplicateRc) return res.status(201).json({ ...serializeRateCon(auto.duplicateRc), duplicate: true });
       useLoadId = auto.load.id;
     }
-    const rc = await createRateCon({ loadId: useLoadId, broker, pickupState, deliveryState, fileBuffer, fileName: att.name || 'rate-confirmation.pdf', mimeType: att.contentType || 'application/pdf', subject });
+    const rc = await createRateCon({ loadId: useLoadId, reference, broker, pickupState, deliveryState, pickupDate, deliveryDate, fileBuffer, fileName: att.name || 'rate-confirmation.pdf', mimeType: att.contentType || 'application/pdf', subject, manual: true });
     res.status(201).json(auto ? { ...rc, loadCreated: auto.created, loadUnassigned: !!auto.unassigned, loadReference: auto.load.reference, loadRoute: auto.load.pickupLocation + ' → ' + auto.load.deliveryLocation } : rc);
   } catch (e) {
     if (e.status) return err(res, e.status, e.message);

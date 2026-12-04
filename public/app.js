@@ -5297,6 +5297,11 @@ async function viewRateCons(main) {
     '<p class="small" id="rcReadSummary" style="display:none"></p>' +
     '<div id="rcRouteFields" style="display:none">' +
     '<div class="form-row">' +
+    '<div class="field"><label>Load number</label><input type="text" id="rcReference" autocomplete="off" placeholder="Read from the RC — fill it in if the read missed it"></div>' +
+    '<div class="field"><label>Pickup date</label><input type="date" id="rcPickupDate"></div>' +
+    '<div class="field"><label>Delivery date</label><input type="date" id="rcDeliveryDate"></div>' +
+    '</div>' +
+    '<div class="form-row">' +
     '<div class="field"><label>Pickup city</label><input type="text" id="rcPickupCity" autocomplete="off"></div>' +
     '<div class="field"><label>Pickup state</label><input type="text" id="rcPickupState" maxlength="2" autocomplete="off"></div>' +
     '<div class="field"><label>Pickup ZIP</label><input type="text" id="rcPickupZip" autocomplete="off"></div>' +
@@ -5306,7 +5311,7 @@ async function viewRateCons(main) {
     '<div class="field"><label>Delivery state</label><input type="text" id="rcDeliveryState" maxlength="2" autocomplete="off"></div>' +
     '<div class="field"><label>Delivery ZIP</label><input type="text" id="rcDeliveryZip" autocomplete="off"></div>' +
     '</div>' +
-    '<p class="small muted">Route read from the RC — correct the city/state here if it\'s wrong. Your correction is what the load gets created with.</p>' +
+    '<p class="small muted">Load number, route and dates read from the RC — correct anything that\'s wrong, or fill the boxes in by hand when the read misses something. What\'s in these boxes is what the load gets created with.</p>' +
     '</div>' +
     '<p class="small muted">Auto: the system reads the RC and creates the load — LXL reference, pickup and delivery city/state, driver from the RC — and the file is renamed to <code id="rcPreview"></code>. Or pick an existing load to attach it to.</p>' +
     '<div class="form-actions"><button class="btn" type="submit">Upload</button></div>' +
@@ -5358,29 +5363,34 @@ async function viewRateCons(main) {
     const rcBrokerEl = document.getElementById('rcBroker');
     const rcAmountHint = document.getElementById('rcAmountHint');
     const rcReadSummary = document.getElementById('rcReadSummary');
-    // Route correction boxes (owner, 2026-11-25): pre-filled with what
-    // the system read; only fields the admin actually changes are sent
-    // with the upload, and those win over the read when the load is
-    // created — the same "correct it if it's wrong" pattern as Amount.
+    // Manual load-number / route / date boxes (owner, 2026-11-25,
+    // extended 2026-12-04): pre-filled with what the system read.
+    // EVERY non-empty box value is sent with the upload — not just
+    // values changed vs the read — so the admin can also fill the
+    // boxes in by hand when the read missed the route or the load
+    // number entirely. (The changed-only rule used to drop typed
+    // values whenever detection had found nothing to compare
+    // against, and the boxes stayed hidden unless a city was read.)
     const rcRouteFields = document.getElementById('rcRouteFields');
     const rcRouteEls = {
+      reference: document.getElementById('rcReference'),
       pickupCity: document.getElementById('rcPickupCity'),
       pickupState: document.getElementById('rcPickupState'),
       pickupZip: document.getElementById('rcPickupZip'),
       deliveryCity: document.getElementById('rcDeliveryCity'),
       deliveryState: document.getElementById('rcDeliveryState'),
       deliveryZip: document.getElementById('rcDeliveryZip'),
+      pickupDate: document.getElementById('rcPickupDate'),
+      deliveryDate: document.getElementById('rcDeliveryDate'),
     };
     let rcDetected = null;
-    const changedRouteFields = () => {
+    const manualFields = () => {
       const out = {};
-      if (!rcDetected) return out;
       for (const k of Object.keys(rcRouteEls)) {
         const el = rcRouteEls[k];
         if (!el) continue;
         const v = el.value.trim();
-        const was = String(rcDetected[k] || '').trim();
-        if (v && v.toUpperCase() !== was.toUpperCase()) out[k] = v;
+        if (v) out[k] = v;
       }
       return out;
     };
@@ -5395,6 +5405,10 @@ async function viewRateCons(main) {
       const fEl = document.getElementById('rcFile');
       const file = fEl && fEl.files && fEl.files[0];
       if (!file) return;
+      // A file is chosen: the manual load-number/route/date boxes
+      // are ALWAYS available from here on (owner, 2026-12-04) —
+      // not only when the read happens to find a city.
+      if (rcRouteFields) rcRouteFields.style.display = '';
       if (rcReadSummary) { rcReadSummary.textContent = 'Opening the document and reading it…'; rcReadSummary.style.display = ''; }
       try {
         const fd = new FormData();
@@ -5408,7 +5422,9 @@ async function viewRateCons(main) {
           rcDetected = det;
           if (rcBrokerEl && det.broker) rcBrokerEl.value = det.broker;
           for (const k of Object.keys(rcRouteEls)) if (rcRouteEls[k]) rcRouteEls[k].value = det[k] || '';
-          if (rcRouteFields && (det.pickupCity || det.deliveryCity)) rcRouteFields.style.display = '';
+          // The manual boxes were already shown when the file was
+          // picked — they stay visible whatever the read found, so
+          // a missed city/state/load number can be typed in by hand.
         }
         // Show EVERYTHING the system read out of the document (owner,
         // 2026-11-23) — load number, broker, amount, full route and
@@ -5440,7 +5456,7 @@ async function viewRateCons(main) {
         const brokerVal = rcBrokerEl ? rcBrokerEl.value.trim() : '';
         const brokerFix = brokerVal && (!rcDetected || brokerVal.toUpperCase() !== String(rcDetected.broker || '').trim().toUpperCase()) ? brokerVal : null;
         if (state.rcOutlook) {
-          res = await api('/api/admin/rate-confirmations/from-outlook', { method: 'POST', body: JSON.stringify({ loadId, messageId: state.rcOutlook.messageId, attachmentId: state.rcOutlook.attachmentId, subject: state.rcOutlook.subject, ...(brokerFix ? { broker: brokerFix } : {}), ...changedRouteFields() }) });
+          res = await api('/api/admin/rate-confirmations/from-outlook', { method: 'POST', body: JSON.stringify({ loadId, messageId: state.rcOutlook.messageId, attachmentId: state.rcOutlook.attachmentId, subject: state.rcOutlook.subject, ...(brokerFix ? { broker: brokerFix } : {}), ...manualFields() }) });
         } else {
           const fd = new FormData(rcForm);
           const amtVal = rcAmountEl ? rcAmountEl.value.trim() : '';
@@ -5449,8 +5465,8 @@ async function viewRateCons(main) {
             if (Number.isFinite(dollars) && dollars >= 0) fd.set('rateCents', String(Math.round(dollars * 100)));
           }
           if (brokerFix) fd.set('broker', brokerFix);
-          const routeFix = changedRouteFields();
-          for (const k of Object.keys(routeFix)) fd.set(k, routeFix[k]);
+          const manual = manualFields();
+          for (const k of Object.keys(manual)) fd.set(k, manual[k]);
           res = await api('/api/admin/rate-confirmations', { method: 'POST', body: fd });
         }
         const saved = (res && (res.filename || (res.rateConfirmation && res.rateConfirmation.filename))) || '';
@@ -5592,6 +5608,11 @@ async function viewRateCons(main) {
     state.rcOutlook = { messageId, attachmentId: att.id, name: att.name, subject };
     const fileInput = document.getElementById('rcFile');
     if (fileInput) fileInput.required = false;
+    // An attachment is selected: the manual load-number/route/date
+    // boxes apply to Outlook uploads too — always show them
+    // (owner, 2026-12-04).
+    const rf = document.getElementById('rcRouteFields');
+    if (rf) rf.style.display = '';
     const chosen = document.getElementById('outlookChosen');
     if (chosen) {
       chosen.innerHTML = 'Selected from Outlook: <strong>' + esc(att.name) + '</strong> — ' + esc(subject) + ' <button class="btn btn-ghost btn-sm" id="outlookClear" type="button">Clear</button>';
@@ -5600,6 +5621,10 @@ async function viewRateCons(main) {
         state.rcOutlook = null;
         if (fileInput) fileInput.required = true;
         chosen.textContent = '';
+        // Hide the manual boxes again only when nothing is chosen
+        // at all — a picked local file keeps them visible.
+        const rf2 = document.getElementById('rcRouteFields');
+        if (rf2 && !(fileInput && fileInput.files && fileInput.files[0])) rf2.style.display = 'none';
       });
     }
     const pv = document.getElementById('rcPreview');
