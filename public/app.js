@@ -5458,7 +5458,14 @@ async function viewRateCons(main) {
         document.getElementById('rcResult').textContent = (saved ? 'Saved as: ' + saved : 'Uploaded.') + loadMsg;
         toast('Rate confirmation uploaded' + (saved ? ' as ' + saved : '') + '.' + loadMsg, 'ok');
         renderAdminView('ratecons');
-      } catch (err) { showError(err); }
+      } catch (err) {
+        // Keep the failure on screen under the form (owner, 2026-12-04:
+        // a failed read looked like "nothing happened" once the toast
+        // faded) — the toast still fires as well.
+        const rr = document.getElementById('rcResult');
+        if (rr) rr.textContent = 'Upload failed: ' + (err && err.message ? err.message : 'Something went wrong.');
+        showError(err);
+      }
     });
   }
   // Outlook: connect this admin's mailbox, pick the RC email + file.
@@ -5544,6 +5551,149 @@ async function viewRateCons(main) {
     rcImportAll.disabled = false;
   });
 
+  // Outlook attachment preview cards (owner, 2026-12-04): broker
+  // emails bury the real rate confirmation under ~15 inline signature
+  // images, so attachments render as preview cards — real files first,
+  // signature images behind a toggle. Clicking a card previews it;
+  // a card's Upload button (or the preview's "Upload this file")
+  // selects the attachment exactly like the old button did AND
+  // submits the RC form in the same click, so the file uploads at
+  // once — no second hunt for the form's Upload button.
+  let rcBlobUrls = [];
+  const rcTrackUrl = (u) => { rcBlobUrls.push(u); return u; };
+  const rcRevokeUrls = () => { rcBlobUrls.forEach((u) => { try { URL.revokeObjectURL(u); } catch { /* already gone */ } }); rcBlobUrls = []; };
+  const rcFmtSize = (n) => (n == null ? '' : (n >= 1048576 ? (n / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(n / 1024)) + ' KB'));
+  const rcAttIsInline = (a) => {
+    if (a.isInline === true) return true;
+    if (a.isInline === false) return false;
+    // Fallback for Graph responses without isInline: PDFs and larger
+    // files are real attachments; small signature-style images are not.
+    const ct = String(a.contentType || '').toLowerCase();
+    const nm = String(a.name || '').toLowerCase();
+    if (ct === 'application/pdf' || /\.pdf$/i.test(nm)) return false;
+    if ((a.size || 0) > 30720) return false;
+    return ct.indexOf('image/') === 0 && /^(image|logo|pin|telephone|globe|mobile-phone)/.test(nm);
+  };
+  const rcFetchBlobUrl = async (messageId, att) => {
+    // An <img> cannot send the portal's Bearer token, so preview bytes
+    // are fetched authenticated (same pattern as downloadFile) and
+    // shown through a blob URL.
+    const res = await fetch('/api/admin/outlook/messages/' + encodeURIComponent(messageId) + '/attachments/' + encodeURIComponent(att.id) + '/content', { headers: { 'Authorization': 'Bearer ' + state.token } });
+    if (res.status === 401) { signOutLocal(); throw new Error('Session expired — please sign in again.'); }
+    if (!res.ok) throw new Error('Preview failed (' + res.status + ')');
+    const blob = await res.blob();
+    const typed = (blob.type && blob.type !== 'application/octet-stream') ? blob : new Blob([await blob.arrayBuffer()], { type: att.contentType || blob.type || 'application/octet-stream' });
+    return rcTrackUrl(URL.createObjectURL(typed));
+  };
+  const rcSelectOutlook = (messageId, att, subject) => {
+    // Exactly what the old attachment button did: mark the pick, free
+    // the file input, show the chosen line with its Clear button, and
+    // refresh the auto filename preview.
+    state.rcOutlook = { messageId, attachmentId: att.id, name: att.name, subject };
+    const fileInput = document.getElementById('rcFile');
+    if (fileInput) fileInput.required = false;
+    const chosen = document.getElementById('outlookChosen');
+    if (chosen) {
+      chosen.innerHTML = 'Selected from Outlook: <strong>' + esc(att.name) + '</strong> — ' + esc(subject) + ' <button class="btn btn-ghost btn-sm" id="outlookClear" type="button">Clear</button>';
+      const clearBtn = document.getElementById('outlookClear');
+      if (clearBtn) clearBtn.addEventListener('click', () => {
+        state.rcOutlook = null;
+        if (fileInput) fileInput.required = true;
+        chosen.textContent = '';
+      });
+    }
+    const pv = document.getElementById('rcPreview');
+    if (pv) {
+      const sel = document.getElementById('rcLoad');
+      const l = loadList.find(x => String(x.id) === (sel && sel.value));
+      pv.textContent = previewName(l, (String(att.name || '').split('.').pop() || 'pdf'));
+    }
+  };
+  function closeRcPreview() { const ov = document.getElementById('rcAttPreview'); if (ov) ov.remove(); }
+  const rcUploadOutlook = (messageId, att, subject) => {
+    rcSelectOutlook(messageId, att, subject);
+    closeRcPreview();
+    // One click = the upload: submit the RC form exactly as its own
+    // Upload button does, so the existing submit handler (Outlook
+    // branch included) does the work — no second upload path.
+    const form = document.getElementById('rcForm');
+    if (form) {
+      if (form.requestSubmit) form.requestSubmit();
+      else form.dispatchEvent(new Event('submit', { cancelable: true }));
+    }
+  };
+  const rcOpenPreview = async (messageId, att, subject) => {
+    closeRcPreview();
+    const ct = String(att.contentType || '').toLowerCase();
+    const isImg = ct.indexOf('image/') === 0;
+    const isPdf = ct === 'application/pdf' || /\.pdf$/i.test(att.name || '');
+    const ov = document.createElement('div');
+    ov.id = 'rcAttPreview';
+    ov.className = 'docs-modal-backdrop';
+    ov.innerHTML = '<div class="docs-modal" style="max-width:860px;width:94vw"><div class="docs-modal-head"><strong>' + esc(att.name) + '</strong>' +
+      '<button class="btn btn-ghost btn-sm" id="rcAttClose" type="button">✕</button></div>' +
+      '<div id="rcAttBody" style="min-height:200px"><p class="muted small">Loading preview…</p></div>' +
+      '<div class="form-actions"><button class="btn btn-blue" id="rcAttUpload" type="button">Upload this file</button>' +
+      '<button class="btn btn-ghost" id="rcAttClose2" type="button">Close</button></div></div>';
+    document.body.appendChild(ov);
+    document.getElementById('rcAttClose').addEventListener('click', closeRcPreview);
+    document.getElementById('rcAttClose2').addEventListener('click', closeRcPreview);
+    ov.addEventListener('click', (e) => { if (e.target === ov) closeRcPreview(); });
+    document.getElementById('rcAttUpload').addEventListener('click', () => rcUploadOutlook(messageId, att, subject));
+    const body = document.getElementById('rcAttBody');
+    if (!isImg && !isPdf) {
+      body.innerHTML = '<p class="small">' + esc(att.name) + (att.size ? ' · ' + rcFmtSize(att.size) : '') + '</p><p class="small muted">Preview isn\'t available for this file type — use Upload this file to send it as the rate confirmation.</p>';
+      return;
+    }
+    try {
+      const url = await rcFetchBlobUrl(messageId, att);
+      if (!document.getElementById('rcAttBody')) return; // closed while loading
+      body.innerHTML = isPdf
+        ? '<iframe title="Attachment preview" style="width:100%;height:65vh;border:0;background:#fff" src="' + url + '"></iframe>'
+        : '<img alt="" style="max-width:100%;max-height:65vh;display:block;margin:0 auto" src="' + url + '">';
+    } catch (err) {
+      if (body) body.innerHTML = '<p class="empty">Could not load the preview.</p>';
+      showError(err);
+    }
+  };
+  const rcAttCard = (messageId, att, subject) => {
+    const ct = String(att.contentType || '').toLowerCase();
+    const isImg = ct.indexOf('image/') === 0;
+    const isPdf = ct === 'application/pdf' || /\.pdf$/i.test(att.name || '');
+    const card = document.createElement('div');
+    card.style.cssText = 'width:150px;border:1px solid rgba(255,255,255,.18);border-radius:10px;padding:8px;cursor:pointer;background:rgba(255,255,255,.03)';
+    const visual = document.createElement('div');
+    visual.style.cssText = 'height:96px;display:flex;align-items:center;justify-content:center;overflow:hidden;border-radius:6px;background:rgba(255,255,255,.05);margin-bottom:6px';
+    if (isImg) {
+      visual.innerHTML = '<span class="muted small">…</span>';
+      rcFetchBlobUrl(messageId, att).then((url) => { visual.innerHTML = '<img alt="" style="max-width:100%;max-height:96px" src="' + url + '">'; }).catch(() => { visual.innerHTML = '<span class="muted small">No preview</span>'; });
+    } else if (isPdf) {
+      visual.innerHTML = '<span style="font-weight:700;font-size:20px;color:#e2574c;border:2px solid #e2574c;border-radius:6px;padding:6px 12px">PDF</span>';
+    } else {
+      visual.innerHTML = '<span style="font-weight:700;font-size:15px;opacity:.75">FILE</span>';
+    }
+    const label = document.createElement('div');
+    label.className = 'small';
+    label.style.cssText = 'white-space:nowrap;overflow:hidden;text-overflow:ellipsis';
+    label.title = att.name || '';
+    label.textContent = att.name || 'attachment';
+    const sub = document.createElement('div');
+    sub.className = 'small muted';
+    sub.textContent = rcFmtSize(att.size) || ' ';
+    const up = document.createElement('button');
+    up.type = 'button';
+    up.className = 'btn btn-blue btn-sm';
+    up.style.cssText = 'width:100%;margin-top:6px';
+    up.textContent = 'Upload';
+    up.addEventListener('click', (ev) => { ev.stopPropagation(); rcUploadOutlook(messageId, att, subject); });
+    card.appendChild(visual);
+    card.appendChild(label);
+    card.appendChild(sub);
+    card.appendChild(up);
+    card.addEventListener('click', () => rcOpenPreview(messageId, att, subject));
+    return card;
+  };
+
   async function loadOutlookMessages(search) {
     const picker = document.getElementById('outlookPicker');
     if (!picker) return;
@@ -5567,31 +5717,40 @@ async function viewRateCons(main) {
         try {
           const atts = await api('/api/admin/outlook/messages/' + encodeURIComponent(el.dataset.outlookMsg) + '/attachments');
           const arr = Array.isArray(atts) ? atts : [];
-          box.innerHTML = arr.length ? arr.map(a =>
-            '<button class="btn btn-sm" data-outlook-att="' + esc(a.id) + '" data-outlook-att-name="' + esc(a.name) + '">' + esc(a.name) + (a.size ? ' (' + Math.round(a.size / 1024) + ' KB)' : '') + '</button> ').join('')
-            : '<p class="small muted">No attachments on this email.</p>';
-          box.querySelectorAll('[data-outlook-att]').forEach(b => b.addEventListener('click', (ev) => {
-            ev.stopPropagation();
-            const subject = el.querySelector('strong').textContent;
-            state.rcOutlook = { messageId: el.dataset.outlookMsg, attachmentId: b.dataset.outlookAtt, name: b.dataset.outlookAttName, subject };
-            const fileInput = document.getElementById('rcFile');
-            if (fileInput) fileInput.required = false;
-            const chosen = document.getElementById('outlookChosen');
-            if (chosen) chosen.innerHTML = 'Selected from Outlook: <strong>' + esc(b.dataset.outlookAttName) + '</strong> — ' + esc(subject) + ' <button class="btn btn-ghost btn-sm" id="outlookClear">Clear</button>';
-            document.getElementById('outlookClear').addEventListener('click', () => {
-              state.rcOutlook = null;
-              if (fileInput) fileInput.required = true;
-              if (chosen) chosen.textContent = '';
+          rcRevokeUrls();
+          box.innerHTML = '';
+          if (!arr.length) { box.innerHTML = '<p class="small muted">No attachments on this email.</p>'; return; }
+          const subject = el.querySelector('strong').textContent;
+          const msgId = el.dataset.outlookMsg;
+          const real = arr.filter((a) => !rcAttIsInline(a));
+          const inline = arr.filter((a) => rcAttIsInline(a));
+          const grid = document.createElement('div');
+          grid.style.cssText = 'display:flex;flex-wrap:wrap;gap:10px;margin-top:8px';
+          real.forEach((a) => grid.appendChild(rcAttCard(msgId, a, subject)));
+          box.appendChild(grid);
+          if (!real.length) {
+            const p = document.createElement('p');
+            p.className = 'small muted';
+            p.textContent = 'No files on this email — only signature images.';
+            box.appendChild(p);
+          }
+          if (inline.length) {
+            const toggle = document.createElement('button');
+            toggle.type = 'button';
+            toggle.className = 'btn btn-ghost btn-sm';
+            toggle.style.cssText = 'margin-top:8px';
+            toggle.textContent = 'Signature images (' + inline.length + ')';
+            const igrid = document.createElement('div');
+            igrid.style.cssText = 'display:none;flex-wrap:wrap;gap:10px;margin-top:8px';
+            let built = false;
+            toggle.addEventListener('click', (ev) => {
+              ev.stopPropagation();
+              if (!built) { built = true; inline.forEach((a) => igrid.appendChild(rcAttCard(msgId, a, subject))); }
+              igrid.style.display = igrid.style.display === 'none' ? 'flex' : 'none';
             });
-            const pv = document.getElementById('rcPreview');
-            if (pv) {
-              const sel = document.getElementById('rcLoad');
-              const l = loadList.find(x => String(x.id) === (sel && sel.value));
-              const ext = (b.dataset.outlookAttName.split('.').pop() || 'pdf');
-              pv.textContent = previewName(l, ext);
-            }
-            toast('Attachment selected — press Upload: the load is created automatically from the RC, or pick a load first to attach it.', 'ok');
-          }));
+            box.appendChild(toggle);
+            box.appendChild(igrid);
+          }
         } catch (err) { box.innerHTML = '<p class="empty">Could not load attachments.</p>'; showError(err); }
       }));
     } catch (err) { picker.innerHTML = '<p class="empty">Could not load emails.</p>'; showError(err); }

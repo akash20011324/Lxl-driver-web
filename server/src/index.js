@@ -9611,7 +9611,7 @@ admin.post('/rate-confirmations', upload.single('file'), async (req, res) => {
     let useLoadId = loadId || null;
     let auto = null;
     if (!useLoadId && fileBuffer) {
-      auto = await findOrCreateLoadFromRc(fileBuffer, undefined, { pickupCity, pickupState, pickupZip, deliveryCity, deliveryState, deliveryZip });
+      auto = await findOrCreateLoadFromRc(fileBuffer, undefined, { pickupCity, pickupState, pickupZip, deliveryCity, deliveryState, deliveryZip }, fileName);
       if (auto.duplicateRc) return res.status(201).json({ ...serializeRateCon(auto.duplicateRc), duplicate: true });
       useLoadId = auto.load.id;
     }
@@ -10685,7 +10685,7 @@ function maybeRunDailyRcImport() {
 // simply attaches to it. Auto-assign rule (owner, 2026-11-19): if
 // the RC names no driver and no truck/trailer number, the load is
 // created UNASSIGNED and the admins are notified to assign it.
-async function findOrCreateLoadFromRc(fileBuffer, subject, routeOverride) {
+async function findOrCreateLoadFromRc(fileBuffer, subject, routeOverride, fileName) {
   const fileHash = crypto.createHash('sha256').update(fileBuffer).digest('hex');
   const dup = db.prepare('SELECT * FROM rate_confirmations WHERE fileHash = ?').get(fileHash);
   if (dup) return { duplicateRc: dup };
@@ -10693,7 +10693,14 @@ async function findOrCreateLoadFromRc(fileBuffer, subject, routeOverride) {
   // its load — see the tombstone block at the load-delete route.
   if (isTombstoned({ fileHash }))
     throw Object.assign(new Error('This rate confirmation was deleted in the portal (load cancelled) — it stays deleted'), { status: 400 });
-  const text = await extractFileText(fileBuffer);
+  const text = await extractFileText(fileBuffer).catch((e) => { console.error('rc text extraction failed', e); return ''; });
+  // Nothing readable at all (owner, 2026-12-04: "the system is not
+  // reading nothing when I click upload"): say THAT, naming the file,
+  // instead of the misleading "no load number" error or a silent
+  // nothing. Filing it on a picked load still works — createRateCon
+  // takes the load's own reference/route/dates.
+  if (String(text || '').trim().length < 40)
+    throw Object.assign(new Error(`The system could not read any text from ${fileName ? '"' + fileName + '"' : 'this file'} — it looks like a scanned image or photo that could not be read, and nothing was uploaded. Pick the load above and upload again to file it on that load, or use a clearer copy of the rate confirmation.`), { status: 400 });
   const f = extractRcLoadFields(text || '', subject || '');
   // Admin route correction (owner, 2026-11-25): the upload form's
   // pickup/delivery city, state and ZIP boxes — filled only when the
@@ -10768,7 +10775,7 @@ admin.post('/rate-confirmations/from-outlook', async (req, res) => {
     let useLoadId = loadId ? Number(loadId) : null;
     let auto = null;
     if (!useLoadId) {
-      auto = await findOrCreateLoadFromRc(fileBuffer, subject, { pickupCity, pickupState, pickupZip, deliveryCity, deliveryState, deliveryZip });
+      auto = await findOrCreateLoadFromRc(fileBuffer, subject, { pickupCity, pickupState, pickupZip, deliveryCity, deliveryState, deliveryZip }, att.name || 'rate-confirmation.pdf');
       if (auto.duplicateRc) return res.status(201).json({ ...serializeRateCon(auto.duplicateRc), duplicate: true });
       useLoadId = auto.load.id;
     }
@@ -10841,13 +10848,41 @@ admin.get('/outlook/messages/:id/attachments', async (req, res) => {
     const accessToken = await outlookAccessToken(user);
     const data = await outlookGraph(
       accessToken,
-      `/me/messages/${encodeURIComponent(req.params.id)}/attachments?$select=id,name,size,contentType`,
+      `/me/messages/${encodeURIComponent(req.params.id)}/attachments?$select=id,name,size,contentType,isInline`,
     );
-    res.json((data.value || []).map((a) => ({ id: a.id, name: a.name, size: a.size ?? null, contentType: a.contentType ?? null })));
+    res.json((data.value || []).map((a) => ({ id: a.id, name: a.name, size: a.size ?? null, contentType: a.contentType ?? null, isInline: !!a.isInline })));
   } catch (e) {
     if (e.status) return err(res, e.status, e.message);
     console.error('outlook attachments failed', e);
     return err(res, 500, 'Could not list attachments');
+  }
+});
+
+// Preview bytes for one Outlook attachment (owner, 2026-12-04): the RC
+// picker's preview cards fetch the file through this route so the admin
+// can SEE the attachment before uploading it. Preview only — nothing
+// is stored; the upload itself still goes through from-outlook, which
+// re-fetches the attachment from Graph on its own.
+admin.get('/outlook/messages/:id/attachments/:attId/content', async (req, res) => {
+  try {
+    const user = getUserById(req.user.id);
+    const accessToken = await outlookAccessToken(user);
+    const att = await outlookGraph(
+      accessToken,
+      `/me/messages/${encodeURIComponent(req.params.id)}/attachments/${encodeURIComponent(req.params.attId)}`,
+    );
+    if (!att.contentBytes)
+      return err(res, 400, 'That attachment has no file content to preview.');
+    const buf = Buffer.from(att.contentBytes, 'base64');
+    const safeName = String(att.name || 'attachment').replace(/["\r\n]/g, '');
+    res.setHeader('Content-Type', att.contentType || 'application/octet-stream');
+    res.setHeader('Content-Disposition', `inline; filename="${safeName}"`);
+    res.setHeader('Content-Length', buf.length);
+    return res.send(buf);
+  } catch (e) {
+    if (e.status) return err(res, e.status, e.message);
+    console.error('outlook attachment content failed', e);
+    return err(res, 500, 'Could not load the attachment preview');
   }
 });
 
@@ -11343,7 +11378,11 @@ async function extractFileText(buf) {
   const isJpeg = buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
   const isPng = buf.length >= 4 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47;
   if (isPdf) {
-    let best = cleanRateText(await pdfTextFromBuffer(buf));
+    // A damaged or encrypted text layer must not kill the whole read:
+    // the OCR stages below can still read the pages as images, so a
+    // pdf.js failure here falls through instead of throwing.
+    let best = '';
+    try { best = cleanRateText(await pdfTextFromBuffer(buf)); } catch (e) { console.error('pdf text layer failed — falling back to OCR', e); }
     if (best.length >= 200) return best;
     // Scanned / image-only PDF: no usable text layer. Read the page
     // images with OCR instead — slower, but the document still counts.
