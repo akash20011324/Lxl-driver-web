@@ -7236,6 +7236,48 @@ async function verifyRateConStates() {
 // only the RC row (and its file's display name) is fixed here. Runs
 // once; the marker row in one_off_jobs keeps later boots from
 // redoing it.
+// One-off (owner, 2026-12-06): CAVCO LXL-0017633 was filed IN -> NJ
+// because the auto-read grabbed the carrier block (LXL's own
+// Indianapolis address) as the pickup. The document's real pickup is
+// AMPI, New Ulm, MN 56073 (Dec 4) and delivery Americold Logistics,
+// South Plainfield, NJ 07080 (Dec 6). The load itself was corrected
+// through Edit Load; this fixes the rate_confirmations row and the
+// stored file's display name, which the Rate Cons list renders.
+async function fixCavcoRc0017633() {
+  try {
+    db.prepare('CREATE TABLE IF NOT EXISTS one_off_jobs (name TEXT PRIMARY KEY, doneAt TEXT)').run();
+    if (db.prepare('SELECT name FROM one_off_jobs WHERE name = ?').get('rc-cavco-0017633-fix-2026-12-06')) return;
+    const rows = db.prepare(
+      `SELECT r.id, r.reference, r.pickupState, r.deliveryState, r.fileId, f.originalFilename
+       FROM rate_confirmations r LEFT JOIN files f ON f.id = r.fileId
+       WHERE r.reference = 'LXL-0017633' OR r.reference = '0017633'`,
+    ).all();
+    if (!rows.length) {
+      console.log('rc cavco fix: RC LXL-0017633 not found — nothing to correct');
+    }
+    for (const row of rows) {
+      if (row.pickupState === 'MN' && row.deliveryState === 'NJ') {
+        console.log(`rc cavco fix: RC ${row.id} already MN->NJ`);
+      } else {
+        db.prepare('UPDATE rate_confirmations SET pickupState = ?, deliveryState = ? WHERE id = ?')
+          .run('MN', 'NJ', row.id);
+        console.log(`rc cavco fix: RC ${row.id} set ${row.pickupState}->MN, ${row.deliveryState}->NJ`);
+      }
+      // The stored file's DISPLAY name embeds the wrong route
+      // (LXL-0017633_IN-NJ_2026-12-04_to_2026-12-06...): fix the display
+      // name only — storedFilename and the file on disk never change.
+      if (row.fileId && row.originalFilename && row.originalFilename.startsWith('LXL-0017633_IN-NJ_2026-12-04_to_2026-12-06')) {
+        db.prepare('UPDATE files SET originalFilename = ? WHERE id = ?')
+          .run('LXL-0017633_MN-NJ_2026-12-04_to_2026-12-06.pdf', row.fileId);
+        console.log(`rc cavco fix: file ${row.fileId} display name set to MN-NJ`);
+      }
+    }
+    db.prepare('INSERT OR REPLACE INTO one_off_jobs (name, doneAt) VALUES (?, ?)').run('rc-cavco-0017633-fix-2026-12-06', now());
+  } catch (e) {
+    console.error('rc cavco fix failed', e);
+  }
+}
+
 async function fixAtsRc217990() {
   try {
     db.prepare('CREATE TABLE IF NOT EXISTS one_off_jobs (name TEXT PRIMARY KEY, doneAt TEXT)').run();
@@ -12284,7 +12326,7 @@ app.listen(PORT, () => {
   setInterval(() => {
     maybeRunDailyRcImport();
   }, RC_DAILY_IMPORT_CHECK_MS);
-  void (async () => { await verifyRateConStates(); await repairRateConDates(); await cleanupRateCons(); await removeCancelledScotlynnLoad(); await adjudicateRateCons(); await adjudicateRateCons2(); await adjudicateRateCons3(); await adjudicateRateCons4(); await adjudicateRateCons5(); await adjudicateRateCons6(); await adjudicateRateCons7(); await adjudicateRateCons8(); await adjudicateRateCons9(); await fixIelLoadDates(); await fixTruckPaymentCategories(); await setupFixedTruckPayments(); await fixTransportFundingFixed(); await addRtc528772Load(); await mergeRtc528772Loads(); await fixCircle2661800(); await fixRtc528772Rate(); await fixRtc528772DeliveryTime(); await fixLoad1197586Driver(); await addMissingUberLoads(); await findMissingRcFiles(); await fetchMissingRcFromMailboxes(); await fetchMissingRcFromMailboxes2(); await fetchMissingRcFromMailboxes3(); await addMissingAkashLoads(); await fetchMissingRcFinal(); await removeDispatchSheetLoads(); await fixCashflowReconciliation(); await removeOutlookFactoring2(); await dumpRc528772(); await fetchRc528772(); await fixRc528772Addresses(); await backfillDocDates(); await backfillUnitPlates(); await backfillUnitPlates2(); await dumpCabCardPlateContext(); await setVerifiedPlates(); await fixAtsRc217990(); })();
+  void (async () => { await verifyRateConStates(); await repairRateConDates(); await cleanupRateCons(); await removeCancelledScotlynnLoad(); await adjudicateRateCons(); await adjudicateRateCons2(); await adjudicateRateCons3(); await adjudicateRateCons4(); await adjudicateRateCons5(); await adjudicateRateCons6(); await adjudicateRateCons7(); await adjudicateRateCons8(); await adjudicateRateCons9(); await fixIelLoadDates(); await fixTruckPaymentCategories(); await setupFixedTruckPayments(); await fixTransportFundingFixed(); await addRtc528772Load(); await mergeRtc528772Loads(); await fixCircle2661800(); await fixRtc528772Rate(); await fixRtc528772DeliveryTime(); await fixLoad1197586Driver(); await addMissingUberLoads(); await findMissingRcFiles(); await fetchMissingRcFromMailboxes(); await fetchMissingRcFromMailboxes2(); await fetchMissingRcFromMailboxes3(); await addMissingAkashLoads(); await fetchMissingRcFinal(); await removeDispatchSheetLoads(); await fixCashflowReconciliation(); await removeOutlookFactoring2(); await dumpRc528772(); await fetchRc528772(); await fixRc528772Addresses(); await backfillDocDates(); await backfillUnitPlates(); await backfillUnitPlates2(); await dumpCabCardPlateContext(); await setVerifiedPlates(); await fixAtsRc217990(); await fixCavcoRc0017633(); })();
   // Re-derive active loads' gate pins with the current geocoder on
   // boot: a stale pin from a weaker geocode must not block a delivery.
   try { db.prepare("UPDATE loads SET deliveryLat = NULL, deliveryLng = NULL, pickupLat = NULL, pickupLng = NULL WHERE status = 'active'").run(); } catch { /* columns may not exist on first boot */ }
