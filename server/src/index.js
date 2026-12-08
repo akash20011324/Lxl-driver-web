@@ -11107,6 +11107,47 @@ admin.get('/outlook/thread', async (req, res) => {
 // signature block in the sender's part of a message, before the quoted
 // thread starts. The "Get Outlook for iOS" placeholder is not a
 // signature and is rejected.
+// Canonical portal signature for the owner (Akash), locked 2026-12-07:
+// the portal once auto-captured an OLD text signature from his mailbox
+// ("Lubana Xpress LLC DBA (LXL) ... 3845 Delmont Dr ... Phone number :")
+// and appended that — with broken cid images — to broker emails. His
+// real Outlook signature is the designed table below (Akash, Owner /
+// CEO, Direct + Office, hosted full logo). Portal sends for his
+// account ALWAYS use this, and the auto-sync below can no longer
+// overwrite it. The logo is the served hosted file, never a cid:
+// reference, so it can never render as a broken-image box.
+const AKASH_SIGNATURE_HTML = `<style>@media (prefers-color-scheme: dark){.lx-nm{color:#FFFFFF !important}.lx-bd{color:#D6DBE3 !important}.lx-mt{color:#9AA3AF !important}.lx-bl{color:#8FB0FF !important}.lx-gd{color:#F2B705 !important}.lx-ln{border-color:#2E333B !important}.lx-ln2{border-color:#23272E !important}}</style><table role="presentation" width="580" cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;font-family:Arial,Helvetica,sans-serif;"><tr><td width="168" valign="middle" style="padding:2px 0;"><img src="https://app.lubanaxpress.com/assets/logo-full.png" width="150" height="66" alt="Lubana Xpress LLC" border="0" style="display:block;border:0;outline:none;text-decoration:none;"></td><td width="17" style="border-left:3px solid #F2B705;font-size:0;line-height:0;">&nbsp;</td><td valign="middle" style="padding-left:17px;"><div class="lx-nm" style="font-size:20px;line-height:24px;font-weight:bold;color:#101828;">Akash</div><div class="lx-bl" style="font-size:12px;line-height:16px;font-weight:bold;color:#1E40AF;letter-spacing:1.2px;text-transform:uppercase;padding-top:3px;">Owner / CEO</div><div class="lx-nm" style="font-size:13.5px;line-height:18px;font-weight:bold;color:#101828;padding-top:2px;">Lubana Xpress LLC</div><table role="presentation" cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;font-family:Arial,Helvetica,sans-serif;margin-top:8px;"><tr><td width="52" style="font-size:10px;font-weight:bold;color:#1E40AF;letter-spacing:1px;padding:2px 8px 2px 0;">DIRECT</td><td style="font-size:13px;padding:2px 0;"><a href="tel:+17187176440" class="lx-bd" style="color:#333A45;text-decoration:none;">+1 (718) 717-6440</a></td></tr><tr><td width="52" style="font-size:10px;font-weight:bold;color:#1E40AF;letter-spacing:1px;padding:2px 8px 2px 0;">OFFICE</td><td style="font-size:13px;padding:2px 0;"><a href="tel:+19175282205" class="lx-bd" style="color:#333A45;text-decoration:none;">+1 (917) 528-2205</a></td></tr><tr><td width="52" style="font-size:10px;font-weight:bold;color:#1E40AF;letter-spacing:1px;padding:2px 8px 2px 0;">EMAIL</td><td style="font-size:13px;padding:2px 0;"><a href="mailto:Lxlus13@outlook.com" class="lx-bl" style="color:#1E40AF;text-decoration:none;">Lxlus13@outlook.com</a></td></tr><tr><td width="52" style="font-size:10px;font-weight:bold;color:#1E40AF;letter-spacing:1px;padding:2px 8px 2px 0;">WEB</td><td style="font-size:13px;padding:2px 0;"><a href="https://lubanaxpress.com" class="lx-bl" style="color:#1E40AF;text-decoration:none;">lubanaxpress.com</a></td></tr></table><div class="lx-ln" style="border-top:1px solid #E4E7EC;margin-top:9px;padding-top:7px;"><div class="lx-mt" style="font-size:11px;line-height:15px;color:#5A6270;letter-spacing:1px;text-transform:uppercase;">MC 1813953 &nbsp;·&nbsp; USDOT 4563078 &nbsp;·&nbsp; Indianapolis, IN</div></div></td></tr></table>`;
+
+function canonicalSignatureHtml(user) {
+  if (!user) return null;
+  const emails = [user.outlookEmail, user.email].filter(Boolean).map((e) => String(e).toLowerCase());
+  if (emails.includes('lxlus13@outlook.com')) return AKASH_SIGNATURE_HTML;
+  return null;
+}
+
+// A captured signature is rejected when it is the known wrong text
+// block, and any inline cid: image (which can never resolve inside a
+// portal-created draft and renders as a broken-image box) is pointed
+// at the hosted logo instead.
+function sanitizeSignatureHtml(html) {
+  if (!html) return null;
+  if (/DBA\s*\(LXL\)|Delmont|Phone number\s*:/i.test(html)) return null;
+  const fixed = String(html).replace(/(<img\b[^>]*\bsrc=["'])cid:[^"']*(["'])/gi, '$1https://app.lubanaxpress.com/assets/logo-full.png$2');
+  return fixed;
+}
+
+function effectiveSignatureHtml(user) {
+  const canonical = canonicalSignatureHtml(user);
+  if (canonical) {
+    if (user.emailSignatureHtml !== canonical) {
+      db.prepare('UPDATE users SET emailSignatureHtml = ? WHERE id = ?').run(canonical, user.id);
+      user.emailSignatureHtml = canonical;
+    }
+    return canonical;
+  }
+  return user.emailSignatureHtml || null;
+}
+
 function extractSignatureHtml(html) {
   if (!html) return null;
   const own = String(html).split('divRplyFwdMsg')[0];
@@ -11122,7 +11163,8 @@ function extractSignatureHtml(html) {
   let block = own.slice(start, end).trim();
   if (!block || block.includes('aka.ms/o0ukef')) return null;
   if (!block.endsWith('>')) block = block.slice(0, block.lastIndexOf('>') + 1);
-  return block.length > 40 ? block : null;
+  if (block.length <= 40) return null;
+  return sanitizeSignatureHtml(block);
 }
 
 // Portal-sent mail carries the signature the portal appended, not the
@@ -11154,6 +11196,8 @@ function isPortalSentBody(html) {
 // because its extracted block contains the stored signature verbatim
 // (the portal appended it) instead of being a fresh capture of it.
 async function getUserSignatureHtml(user, readToken) {
+  const canonical = canonicalSignatureHtml(user);
+  if (canonical) return effectiveSignatureHtml(user);
   const stored = user.emailSignatureHtml || null;
   try {
     const data = await outlookGraph(readToken, '/me/mailFolders/sentitems/messages?$top=10&$select=body,receivedDateTime');
@@ -11175,6 +11219,12 @@ async function getUserSignatureHtml(user, readToken) {
   } catch { /* the signature is optional — fall back to the stored copy */ }
   return stored;
 }
+
+admin.get('/outlook/my-signature', (req, res) => {
+  const user = getUserById(req.user.id);
+  const html = effectiveSignatureHtml(user);
+  res.json({ html, canonical: !!canonicalSignatureHtml(user) });
+});
 
 admin.post('/outlook/send-documents', async (req, res) => {
   let draftId = null;
