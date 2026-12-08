@@ -4969,7 +4969,16 @@ async function geocodeAddress(address, warehouse) {
   // from completing a delivery he was standing at (2026-11-16).
   if (warehouse) {
     const byBiz = await geocodeGoogleForward(`${warehouse}, ${address}`);
-    if (byBiz) return byBiz;
+    if (byBiz) {
+      // A business-name match can land on a DIFFERENT facility of the
+      // same chain across the country (owner's LXL-1006203, 2026-12-08:
+      // the delivery pin sat near the pickup, so trip progress read 0%
+      // with the truck already in Ohio). When the street address itself
+      // geocodes >150 mi away from the business pin, trust the address.
+      const byAddr = await geocodeGoogleForward(address);
+      if (byAddr && distanceMeters(byBiz.lat, byBiz.lng, byAddr.lat, byAddr.lng) > 241000) return byAddr;
+      return byBiz;
+    }
   }
   const byGoogle = await geocodeGoogleForward(address);
   if (byGoogle) return byGoogle;
@@ -7243,6 +7252,37 @@ async function verifyRateConStates() {
 // South Plainfield, NJ 07080 (Dec 6). The load itself was corrected
 // through Edit Load; this fixes the rate_confirmations row and the
 // stored file's display name, which the Rate Cons list renders.
+async function fixLoad1006203Coords() {
+  try {
+    db.prepare('CREATE TABLE IF NOT EXISTS one_off_jobs (name TEXT PRIMARY KEY, doneAt TEXT)').run();
+    if (db.prepare('SELECT name FROM one_off_jobs WHERE name = ?').get('load-1006203-coords-fix-2026-12-08')) return;
+    // Verified against the street addresses themselves (US Census +
+    // Nominatim, 2026-12-08): pickup 520 Forest Rd, Hazle Township, PA
+    // 18202 -> 40.9304048,-76.0422791; delivery 3600 NW 12th St,
+    // Lincoln, NE 68521 -> 40.8476441,-96.7381368. The stored route
+    // coords made loadProgress read 0% with the truck already in Ohio
+    // (fresh GPS fix), so at least one end is pinned wrong.
+    const PICKUP = { lat: 40.9304048, lng: -76.0422791 };
+    const DELIVERY = { lat: 40.8476441, lng: -96.7381368 };
+    const load = db.prepare("SELECT * FROM loads WHERE reference = 'LXL-1006203'").get();
+    if (!load) {
+      console.log('load 1006203 coords fix: load not found');
+    } else {
+      const off = (lat, lng, v) => typeof lat !== 'number' || typeof lng !== 'number' || distanceMeters(lat, lng, v.lat, v.lng) > 8000;
+      if (off(load.pickupLat, load.pickupLng, PICKUP) || off(load.deliveryLat, load.deliveryLng, DELIVERY)) {
+        console.log(`load 1006203 coords fix: stored pickup=${load.pickupLat},${load.pickupLng} delivery=${load.deliveryLat},${load.deliveryLng} — resetting to the verified address coords`);
+        db.prepare('UPDATE loads SET pickupLat = ?, pickupLng = ?, deliveryLat = ?, deliveryLng = ? WHERE id = ?')
+          .run(PICKUP.lat, PICKUP.lng, DELIVERY.lat, DELIVERY.lng, load.id);
+      } else {
+        console.log('load 1006203 coords fix: stored coords already match the verified addresses');
+      }
+    }
+    db.prepare('INSERT OR REPLACE INTO one_off_jobs (name, doneAt) VALUES (?, ?)').run('load-1006203-coords-fix-2026-12-08', now());
+  } catch (e) {
+    console.error('load 1006203 coords fix failed', e);
+  }
+}
+
 async function fixCavcoRc0017633() {
   try {
     db.prepare('CREATE TABLE IF NOT EXISTS one_off_jobs (name TEXT PRIMARY KEY, doneAt TEXT)').run();
@@ -12376,7 +12416,7 @@ app.listen(PORT, () => {
   setInterval(() => {
     maybeRunDailyRcImport();
   }, RC_DAILY_IMPORT_CHECK_MS);
-  void (async () => { await verifyRateConStates(); await repairRateConDates(); await cleanupRateCons(); await removeCancelledScotlynnLoad(); await adjudicateRateCons(); await adjudicateRateCons2(); await adjudicateRateCons3(); await adjudicateRateCons4(); await adjudicateRateCons5(); await adjudicateRateCons6(); await adjudicateRateCons7(); await adjudicateRateCons8(); await adjudicateRateCons9(); await fixIelLoadDates(); await fixTruckPaymentCategories(); await setupFixedTruckPayments(); await fixTransportFundingFixed(); await addRtc528772Load(); await mergeRtc528772Loads(); await fixCircle2661800(); await fixRtc528772Rate(); await fixRtc528772DeliveryTime(); await fixLoad1197586Driver(); await addMissingUberLoads(); await findMissingRcFiles(); await fetchMissingRcFromMailboxes(); await fetchMissingRcFromMailboxes2(); await fetchMissingRcFromMailboxes3(); await addMissingAkashLoads(); await fetchMissingRcFinal(); await removeDispatchSheetLoads(); await fixCashflowReconciliation(); await removeOutlookFactoring2(); await dumpRc528772(); await fetchRc528772(); await fixRc528772Addresses(); await backfillDocDates(); await backfillUnitPlates(); await backfillUnitPlates2(); await dumpCabCardPlateContext(); await setVerifiedPlates(); await fixAtsRc217990(); await fixCavcoRc0017633(); })();
+  void (async () => { await verifyRateConStates(); await repairRateConDates(); await cleanupRateCons(); await removeCancelledScotlynnLoad(); await adjudicateRateCons(); await adjudicateRateCons2(); await adjudicateRateCons3(); await adjudicateRateCons4(); await adjudicateRateCons5(); await adjudicateRateCons6(); await adjudicateRateCons7(); await adjudicateRateCons8(); await adjudicateRateCons9(); await fixIelLoadDates(); await fixTruckPaymentCategories(); await setupFixedTruckPayments(); await fixTransportFundingFixed(); await addRtc528772Load(); await mergeRtc528772Loads(); await fixCircle2661800(); await fixRtc528772Rate(); await fixRtc528772DeliveryTime(); await fixLoad1197586Driver(); await addMissingUberLoads(); await findMissingRcFiles(); await fetchMissingRcFromMailboxes(); await fetchMissingRcFromMailboxes2(); await fetchMissingRcFromMailboxes3(); await addMissingAkashLoads(); await fetchMissingRcFinal(); await removeDispatchSheetLoads(); await fixCashflowReconciliation(); await removeOutlookFactoring2(); await dumpRc528772(); await fetchRc528772(); await fixRc528772Addresses(); await backfillDocDates(); await backfillUnitPlates(); await backfillUnitPlates2(); await dumpCabCardPlateContext(); await setVerifiedPlates(); await fixAtsRc217990(); await fixCavcoRc0017633(); await fixLoad1006203Coords(); })();
   // Re-derive active loads' gate pins with the current geocoder on
   // boot: a stale pin from a weaker geocode must not block a delivery.
   try { db.prepare("UPDATE loads SET deliveryLat = NULL, deliveryLng = NULL, pickupLat = NULL, pickupLng = NULL WHERE status = 'active'").run(); } catch { /* columns may not exist on first boot */ }
