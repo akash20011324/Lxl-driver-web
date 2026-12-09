@@ -7252,6 +7252,60 @@ async function verifyRateConStates() {
 // South Plainfield, NJ 07080 (Dec 6). The load itself was corrected
 // through Edit Load; this fixes the rate_confirmations row and the
 // stored file's display name, which the Rate Cons list renders.
+async function cleanupBolEmailJunk() {
+  try {
+    db.prepare('CREATE TABLE IF NOT EXISTS one_off_jobs (name TEXT PRIMARY KEY, doneAt TEXT)').run();
+    if (db.prepare('SELECT name FROM one_off_jobs WHERE name = ?').get('bol-email-junk-cleanup-2026-12-09')) return;
+    // The BOL email import (before today's per-file gate) filed every
+    // attachment of a matched email as a BOL — including Outlook
+    // signature logos and copies of photos already filed under their
+    // own kinds. Remove, on every load:
+    //  1. bol-kind documents whose file name is an email signature
+    //     image (image001.png and friends);
+    //  2. bol-kind documents whose exact file content already exists
+    //     on the SAME load under another document (the original stays).
+    // For LXL-44582 specifically (owner flagged it 2026-12-09: Arsh
+    // uploaded exactly ONE delivery file from the app,
+    // LXL-44582-delivery-bol.pdf), also remove every other
+    // delivery_bol document — the rest came from the email burst.
+    const rows = db.prepare(
+      `SELECT d.id AS docId, d.kind, d.loadId, f.originalFilename, f.fileHash
+       FROM documents d JOIN files f ON f.id = d.fileId
+       WHERE d.kind IN ('pickup_bol', 'delivery_bol')`,
+    ).all();
+    const byLoadHash = new Map();
+    const allDocs = db.prepare(
+      `SELECT d.id AS docId, d.kind, d.loadId, f.fileHash
+       FROM documents d JOIN files f ON f.id = d.fileId`,
+    ).all();
+    for (const d of allDocs) {
+      const k = d.loadId + ':' + d.fileHash;
+      if (!byLoadHash.has(k)) byLoadHash.set(k, []);
+      byLoadHash.get(k).push(d);
+    }
+    const load44582 = db.prepare("SELECT id FROM loads WHERE reference = 'LXL-44582'").get();
+    let removed = 0;
+    for (const r of rows) {
+      const name = r.originalFilename || '';
+      let why = null;
+      if (/^image0*\d+\.(png|jpe?g|gif)$/i.test(name)) why = 'signature image';
+      else {
+        const twins = (byLoadHash.get(r.loadId + ':' + r.fileHash) || []).filter((t) => t.docId !== r.docId);
+        if (twins.length) why = 'duplicate of doc ' + twins[0].docId + ' (' + twins[0].kind + ')';
+      }
+      if (!why && load44582 && r.loadId === load44582.id && r.kind === 'delivery_bol' && name !== 'LXL-44582-delivery-bol.pdf') why = 'email-import pile-up on LXL-44582';
+      if (!why) continue;
+      db.prepare('DELETE FROM documents WHERE id = ?').run(r.docId);
+      removed += 1;
+      console.log(`bol junk cleanup: removed doc ${r.docId} (${r.kind}, ${name}) from load ${r.loadId} — ${why}`);
+    }
+    console.log(`bol junk cleanup: ${removed} document(s) removed`);
+    db.prepare('INSERT OR REPLACE INTO one_off_jobs (name, doneAt) VALUES (?, ?)').run('bol-email-junk-cleanup-2026-12-09', now());
+  } catch (e) {
+    console.error('bol junk cleanup failed', e);
+  }
+}
+
 async function fixLoad1006203Coords() {
   try {
     db.prepare('CREATE TABLE IF NOT EXISTS one_off_jobs (name TEXT PRIMARY KEY, doneAt TEXT)').run();
@@ -10498,12 +10552,22 @@ async function runRcImportStep(rawState, { resumeSaved = false } = {}) {
               continue;
             }
             for (const att of files) {
+              // Per-file gate (owner, 2026-12-09): an email that merely
+              // MENTIONS a BOL used to dump EVERY attachment onto the
+              // load as delivery BOLs — signature logos (image001.png),
+              // the pickup BOL, unit/seal/load photos — because the old
+              // code classified by the email SUBJECT. Only a file whose
+              // own name says it is a BOL/POD is paperwork; classify by
+              // the file name alone.
+              if (!/bol|pod|lading|signed|proof|deliver/i.test(att.name || '')) continue;
               const { fileBuffer } = await outlookAttachmentBuffer(mbUser, m.id, att.id);
               if (!fileBuffer || !fileBuffer.length) continue;
               const h = crypto.createHash('sha256').update(fileBuffer).digest('hex');
               const dup = db.prepare('SELECT d.id FROM documents d JOIN files fl ON fl.id = d.fileId WHERE d.loadId = ? AND fl.fileHash = ?').get(load.id, h);
               if (dup) { counts.bolsDuplicate += 1; continue; }
-              const kind = /deliver|proof|\bpod\b|signed|receipt/i.test(subject + ' ' + (att.name || '')) ? 'delivery_bol' : 'pickup_bol';
+              const dupName = db.prepare('SELECT d.id FROM documents d JOIN files fl ON fl.id = d.fileId WHERE d.loadId = ? AND fl.originalFilename = ?').get(load.id, att.name || '');
+              if (dupName) { counts.bolsDuplicate += 1; continue; }
+              const kind = /deliver|proof|\bpod\b|signed/i.test(att.name || '') ? 'delivery_bol' : 'pickup_bol';
               const ext = path.extname(att.name || '') || '.pdf';
               const stored = crypto.randomBytes(16).toString('hex') + ext;
               fs.writeFileSync(path.join(UPLOADS_DIR, stored), fileBuffer);
@@ -12416,7 +12480,7 @@ app.listen(PORT, () => {
   setInterval(() => {
     maybeRunDailyRcImport();
   }, RC_DAILY_IMPORT_CHECK_MS);
-  void (async () => { await verifyRateConStates(); await repairRateConDates(); await cleanupRateCons(); await removeCancelledScotlynnLoad(); await adjudicateRateCons(); await adjudicateRateCons2(); await adjudicateRateCons3(); await adjudicateRateCons4(); await adjudicateRateCons5(); await adjudicateRateCons6(); await adjudicateRateCons7(); await adjudicateRateCons8(); await adjudicateRateCons9(); await fixIelLoadDates(); await fixTruckPaymentCategories(); await setupFixedTruckPayments(); await fixTransportFundingFixed(); await addRtc528772Load(); await mergeRtc528772Loads(); await fixCircle2661800(); await fixRtc528772Rate(); await fixRtc528772DeliveryTime(); await fixLoad1197586Driver(); await addMissingUberLoads(); await findMissingRcFiles(); await fetchMissingRcFromMailboxes(); await fetchMissingRcFromMailboxes2(); await fetchMissingRcFromMailboxes3(); await addMissingAkashLoads(); await fetchMissingRcFinal(); await removeDispatchSheetLoads(); await fixCashflowReconciliation(); await removeOutlookFactoring2(); await dumpRc528772(); await fetchRc528772(); await fixRc528772Addresses(); await backfillDocDates(); await backfillUnitPlates(); await backfillUnitPlates2(); await dumpCabCardPlateContext(); await setVerifiedPlates(); await fixAtsRc217990(); await fixCavcoRc0017633(); await fixLoad1006203Coords(); })();
+  void (async () => { await verifyRateConStates(); await repairRateConDates(); await cleanupRateCons(); await removeCancelledScotlynnLoad(); await adjudicateRateCons(); await adjudicateRateCons2(); await adjudicateRateCons3(); await adjudicateRateCons4(); await adjudicateRateCons5(); await adjudicateRateCons6(); await adjudicateRateCons7(); await adjudicateRateCons8(); await adjudicateRateCons9(); await fixIelLoadDates(); await fixTruckPaymentCategories(); await setupFixedTruckPayments(); await fixTransportFundingFixed(); await addRtc528772Load(); await mergeRtc528772Loads(); await fixCircle2661800(); await fixRtc528772Rate(); await fixRtc528772DeliveryTime(); await fixLoad1197586Driver(); await addMissingUberLoads(); await findMissingRcFiles(); await fetchMissingRcFromMailboxes(); await fetchMissingRcFromMailboxes2(); await fetchMissingRcFromMailboxes3(); await addMissingAkashLoads(); await fetchMissingRcFinal(); await removeDispatchSheetLoads(); await fixCashflowReconciliation(); await removeOutlookFactoring2(); await dumpRc528772(); await fetchRc528772(); await fixRc528772Addresses(); await backfillDocDates(); await backfillUnitPlates(); await backfillUnitPlates2(); await dumpCabCardPlateContext(); await setVerifiedPlates(); await fixAtsRc217990(); await fixCavcoRc0017633(); await fixLoad1006203Coords(); await cleanupBolEmailJunk(); })();
   // Re-derive active loads' gate pins with the current geocoder on
   // boot: a stale pin from a weaker geocode must not block a delivery.
   try { db.prepare("UPDATE loads SET deliveryLat = NULL, deliveryLng = NULL, pickupLat = NULL, pickupLng = NULL WHERE status = 'active'").run(); } catch { /* columns may not exist on first boot */ }
