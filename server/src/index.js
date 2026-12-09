@@ -7325,6 +7325,37 @@ async function restoreBolDocs20261209() {
   }
 }
 
+async function cleanup1006203Pickup() {
+  try {
+    db.prepare('CREATE TABLE IF NOT EXISTS one_off_jobs (name TEXT PRIMARY KEY, doneAt TEXT)').run();
+    if (db.prepare('SELECT name FROM one_off_jobs WHERE name = ?').get('bol-1006203-pickup-cleanup-2026-12-09')) return;
+    // Owner-approved 2026-12-09: LXL-1006203's Pickup BOLs tab piled up
+    // the same email-import junk (3 JPGs, 2 signature images, a second
+    // copy of the pickup BOL PDF). Keep exactly one pickup_bol — the
+    // earliest LXL-1006203-pickup-bol.pdf (the driver's 12/7 upload) —
+    // and remove the other pickup_bol document rows on load 112.
+    const docs = db.prepare(
+      `SELECT d.id AS docId, f.originalFilename AS filename, f.createdAt AS fileCreatedAt
+       FROM documents d JOIN files f ON f.id = d.fileId
+       WHERE d.loadId = 112 AND d.kind = 'pickup_bol'
+       ORDER BY f.createdAt ASC, d.id ASC`,
+    ).all();
+    const keep = docs.find((d) => d.filename === 'LXL-1006203-pickup-bol.pdf');
+    if (!keep) { console.log('bol 1006203 pickup cleanup: no pickup-bol.pdf found, nothing removed'); return; }
+    let removed = 0;
+    for (const d of docs) {
+      if (d.docId === keep.docId) continue;
+      db.prepare('DELETE FROM documents WHERE id = ?').run(d.docId);
+      removed += 1;
+      console.log(`bol 1006203 pickup cleanup: removed doc ${d.docId} (${d.filename})`);
+    }
+    console.log(`bol 1006203 pickup cleanup: kept doc ${keep.docId} (${keep.filename}, ${keep.fileCreatedAt}), removed ${removed}`);
+    db.prepare('INSERT OR REPLACE INTO one_off_jobs (name, doneAt) VALUES (?, ?)').run('bol-1006203-pickup-cleanup-2026-12-09', now());
+  } catch (e) {
+    console.error('bol 1006203 pickup cleanup failed', e);
+  }
+}
+
 async function cleanupBolEmailJunk() {
   try {
     db.prepare('CREATE TABLE IF NOT EXISTS one_off_jobs (name TEXT PRIMARY KEY, doneAt TEXT)').run();
@@ -12553,7 +12584,7 @@ app.listen(PORT, () => {
   setInterval(() => {
     maybeRunDailyRcImport();
   }, RC_DAILY_IMPORT_CHECK_MS);
-  void (async () => { await verifyRateConStates(); await repairRateConDates(); await cleanupRateCons(); await removeCancelledScotlynnLoad(); await adjudicateRateCons(); await adjudicateRateCons2(); await adjudicateRateCons3(); await adjudicateRateCons4(); await adjudicateRateCons5(); await adjudicateRateCons6(); await adjudicateRateCons7(); await adjudicateRateCons8(); await adjudicateRateCons9(); await fixIelLoadDates(); await fixTruckPaymentCategories(); await setupFixedTruckPayments(); await fixTransportFundingFixed(); await addRtc528772Load(); await mergeRtc528772Loads(); await fixCircle2661800(); await fixRtc528772Rate(); await fixRtc528772DeliveryTime(); await fixLoad1197586Driver(); await addMissingUberLoads(); await findMissingRcFiles(); await fetchMissingRcFromMailboxes(); await fetchMissingRcFromMailboxes2(); await fetchMissingRcFromMailboxes3(); await addMissingAkashLoads(); await fetchMissingRcFinal(); await removeDispatchSheetLoads(); await fixCashflowReconciliation(); await removeOutlookFactoring2(); await dumpRc528772(); await fetchRc528772(); await fixRc528772Addresses(); await backfillDocDates(); await backfillUnitPlates(); await backfillUnitPlates2(); await dumpCabCardPlateContext(); await setVerifiedPlates(); await fixAtsRc217990(); await fixCavcoRc0017633(); await fixLoad1006203Coords(); await cleanupBolEmailJunk(); await restoreBolDocs20261209(); })();
+  void (async () => { await verifyRateConStates(); await repairRateConDates(); await cleanupRateCons(); await removeCancelledScotlynnLoad(); await adjudicateRateCons(); await adjudicateRateCons2(); await adjudicateRateCons3(); await adjudicateRateCons4(); await adjudicateRateCons5(); await adjudicateRateCons6(); await adjudicateRateCons7(); await adjudicateRateCons8(); await adjudicateRateCons9(); await fixIelLoadDates(); await fixTruckPaymentCategories(); await setupFixedTruckPayments(); await fixTransportFundingFixed(); await addRtc528772Load(); await mergeRtc528772Loads(); await fixCircle2661800(); await fixRtc528772Rate(); await fixRtc528772DeliveryTime(); await fixLoad1197586Driver(); await addMissingUberLoads(); await findMissingRcFiles(); await fetchMissingRcFromMailboxes(); await fetchMissingRcFromMailboxes2(); await fetchMissingRcFromMailboxes3(); await addMissingAkashLoads(); await fetchMissingRcFinal(); await removeDispatchSheetLoads(); await fixCashflowReconciliation(); await removeOutlookFactoring2(); await dumpRc528772(); await fetchRc528772(); await fixRc528772Addresses(); await backfillDocDates(); await backfillUnitPlates(); await backfillUnitPlates2(); await dumpCabCardPlateContext(); await setVerifiedPlates(); await fixAtsRc217990(); await fixCavcoRc0017633(); await fixLoad1006203Coords(); await cleanupBolEmailJunk(); await restoreBolDocs20261209(); await cleanup1006203Pickup(); })();
   // Re-derive active loads' gate pins with the current geocoder on
   // boot: a stale pin from a weaker geocode must not block a delivery.
   try { db.prepare("UPDATE loads SET deliveryLat = NULL, deliveryLng = NULL, pickupLat = NULL, pickupLng = NULL WHERE status = 'active'").run(); } catch { /* columns may not exist on first boot */ }
