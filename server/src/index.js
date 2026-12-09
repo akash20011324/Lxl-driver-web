@@ -7252,6 +7252,79 @@ async function verifyRateConStates() {
 // South Plainfield, NJ 07080 (Dec 6). The load itself was corrected
 // through Edit Load; this fixes the rate_confirmations row and the
 // stored file's display name, which the Rate Cons list renders.
+async function restoreBolDocs20261209() {
+  try {
+    db.prepare('CREATE TABLE IF NOT EXISTS one_off_jobs (name TEXT PRIMARY KEY, doneAt TEXT)').run();
+    if (db.prepare('SELECT name FROM one_off_jobs WHERE name = ?').get('bol-docs-restore-2026-12-09')) return;
+    // Restore the real BOL documents that cleanupBolEmailJunk wrongly
+    // removed on 2026-12-09: its hash-twin rule fired on generated BOL
+    // PDFs portal-wide (their file rows carry a source file's hash, so
+    // "duplicate" matches were meaningless). The cleanup deleted only
+    // documents rows — every file row still exists — so each entry
+    // below re-links the load to its still-unreferenced file row.
+    // NOT restored (true junk, per the owner): the image00N signature
+    // images and the four LXL-44582 email pile-up files (docs
+    // 297-301 in the removal log).
+    const ENTRIES = [
+      [1, 'pickup_bol', 'LXL-2038499-pickup-bol.pdf'],
+      [1, 'delivery_bol', 'LXL-2038499-delivery-bol.pdf'],
+      [66, 'pickup_bol', 'LXL-528772-pickup-bol.pdf'],
+      [66, 'delivery_bol', 'LXL-528772-delivery-bol.pdf'],
+      [75, 'pickup_bol', 'LXL-9990285-pickup-bol.pdf'],
+      [75, 'delivery_bol', 'LXL-9990285-delivery-bol.pdf'],
+      [82, 'pickup_bol', 'LXL-217990-pickup-bol.pdf'],
+      [82, 'delivery_bol', 'LXL-217990-delivery-bol.pdf'],
+      [84, 'pickup_bol', 'LXL-1201115-pickup-bol.pdf'],
+      [84, 'delivery_bol', 'LXL-1201115-delivery-bol.pdf'],
+      [86, 'pickup_bol', 'LXL-S4564879-pickup-bol.pdf'],
+      [86, 'delivery_bol', 'LXL-S4564879-delivery-bol.pdf'],
+      [89, 'pickup_bol', 'LXL-683405-pickup-bol.pdf'],
+      [89, 'delivery_bol', 'LXL-683405-delivery-bol.pdf'],
+      [94, 'pickup_bol', 'LXL-132960167-pickup-bol.pdf'],
+      [94, 'delivery_bol', 'LXL-132960167-delivery-bol.pdf'],
+      [97, 'pickup_bol', 'LXL-4863316-1-pickup-bol.pdf'],
+      [97, 'delivery_bol', 'LXL-4863316-1-delivery-bol.pdf'],
+      [99, 'pickup_bol', 'LXL-0348042-pickup-bol.pdf'],
+      [99, 'delivery_bol', 'LXL-0348042-delivery-bol.pdf'],
+      [100, 'pickup_bol', 'LXL-683448-pickup-bol.pdf'],
+      [100, 'delivery_bol', 'LXL-683448-delivery-bol.pdf'],
+      [104, 'pickup_bol', 'LXL-1692904-pickup-bol.pdf'],
+      [104, 'delivery_bol', 'LXL-1692904-delivery-bol.pdf'],
+      [104, 'delivery_bol', 'LXL-1692904-delivery-bol.pdf'],
+      [106, 'pickup_bol', 'LXL-2005112511-pickup-bol.pdf'],
+      [106, 'delivery_bol', 'LXL-2005112511-delivery-bol.pdf'],
+      [108, 'pickup_bol', 'LXL-31413-17161-pickup-bol.pdf'],
+      [108, 'delivery_bol', 'LXL-31413-17161-delivery-bol.pdf'],
+      [110, 'pickup_bol', 'LXL-0017633-pickup-bol.pdf'],
+      [110, 'delivery_bol', 'LXL-0017633-delivery-bol.pdf'],
+      [111, 'pickup_bol', 'LXL-44582-pickup-bol.pdf'],
+      [111, 'delivery_bol', 'LXL-44582-delivery-bol.pdf'],
+      [112, 'pickup_bol', 'LXL-1006203-pickup-bol.pdf'],
+      [112, 'delivery_bol', 'LXL-1006203-delivery-bol.pdf'],
+    ];
+    let restored = 0, missing = 0;
+    for (const [loadId, kind, filename] of ENTRIES) {
+      const load = db.prepare('SELECT * FROM loads WHERE id = ?').get(loadId);
+      if (!load) { console.log(`bol restore: load ${loadId} not found for ${filename}`); missing += 1; continue; }
+      const file = db.prepare(
+        `SELECT f.id, f.createdAt FROM files f
+         WHERE f.originalFilename = ? AND f.driverId = ?
+           AND f.id NOT IN (SELECT fileId FROM documents)
+         ORDER BY f.id ASC`,
+      ).get(filename, load.driverId);
+      if (!file) { console.log(`bol restore: no unreferenced file row for ${filename} (load ${loadId})`); missing += 1; continue; }
+      db.prepare('INSERT INTO documents (kind, loadId, category, label, amountCents, fileId, driverId, createdAt) VALUES (?, ?, NULL, NULL, NULL, ?, ?, ?)')
+        .run(kind, loadId, file.id, load.driverId, file.createdAt || now());
+      restored += 1;
+      console.log(`bol restore: load ${loadId} ${kind} ${filename} -> file ${file.id}`);
+    }
+    console.log(`bol restore: ${restored} restored, ${missing} missing`);
+    db.prepare('INSERT OR REPLACE INTO one_off_jobs (name, doneAt) VALUES (?, ?)').run('bol-docs-restore-2026-12-09', now());
+  } catch (e) {
+    console.error('bol restore failed', e);
+  }
+}
+
 async function cleanupBolEmailJunk() {
   try {
     db.prepare('CREATE TABLE IF NOT EXISTS one_off_jobs (name TEXT PRIMARY KEY, doneAt TEXT)').run();
@@ -12480,7 +12553,7 @@ app.listen(PORT, () => {
   setInterval(() => {
     maybeRunDailyRcImport();
   }, RC_DAILY_IMPORT_CHECK_MS);
-  void (async () => { await verifyRateConStates(); await repairRateConDates(); await cleanupRateCons(); await removeCancelledScotlynnLoad(); await adjudicateRateCons(); await adjudicateRateCons2(); await adjudicateRateCons3(); await adjudicateRateCons4(); await adjudicateRateCons5(); await adjudicateRateCons6(); await adjudicateRateCons7(); await adjudicateRateCons8(); await adjudicateRateCons9(); await fixIelLoadDates(); await fixTruckPaymentCategories(); await setupFixedTruckPayments(); await fixTransportFundingFixed(); await addRtc528772Load(); await mergeRtc528772Loads(); await fixCircle2661800(); await fixRtc528772Rate(); await fixRtc528772DeliveryTime(); await fixLoad1197586Driver(); await addMissingUberLoads(); await findMissingRcFiles(); await fetchMissingRcFromMailboxes(); await fetchMissingRcFromMailboxes2(); await fetchMissingRcFromMailboxes3(); await addMissingAkashLoads(); await fetchMissingRcFinal(); await removeDispatchSheetLoads(); await fixCashflowReconciliation(); await removeOutlookFactoring2(); await dumpRc528772(); await fetchRc528772(); await fixRc528772Addresses(); await backfillDocDates(); await backfillUnitPlates(); await backfillUnitPlates2(); await dumpCabCardPlateContext(); await setVerifiedPlates(); await fixAtsRc217990(); await fixCavcoRc0017633(); await fixLoad1006203Coords(); await cleanupBolEmailJunk(); })();
+  void (async () => { await verifyRateConStates(); await repairRateConDates(); await cleanupRateCons(); await removeCancelledScotlynnLoad(); await adjudicateRateCons(); await adjudicateRateCons2(); await adjudicateRateCons3(); await adjudicateRateCons4(); await adjudicateRateCons5(); await adjudicateRateCons6(); await adjudicateRateCons7(); await adjudicateRateCons8(); await adjudicateRateCons9(); await fixIelLoadDates(); await fixTruckPaymentCategories(); await setupFixedTruckPayments(); await fixTransportFundingFixed(); await addRtc528772Load(); await mergeRtc528772Loads(); await fixCircle2661800(); await fixRtc528772Rate(); await fixRtc528772DeliveryTime(); await fixLoad1197586Driver(); await addMissingUberLoads(); await findMissingRcFiles(); await fetchMissingRcFromMailboxes(); await fetchMissingRcFromMailboxes2(); await fetchMissingRcFromMailboxes3(); await addMissingAkashLoads(); await fetchMissingRcFinal(); await removeDispatchSheetLoads(); await fixCashflowReconciliation(); await removeOutlookFactoring2(); await dumpRc528772(); await fetchRc528772(); await fixRc528772Addresses(); await backfillDocDates(); await backfillUnitPlates(); await backfillUnitPlates2(); await dumpCabCardPlateContext(); await setVerifiedPlates(); await fixAtsRc217990(); await fixCavcoRc0017633(); await fixLoad1006203Coords(); await cleanupBolEmailJunk(); await restoreBolDocs20261209(); })();
   // Re-derive active loads' gate pins with the current geocoder on
   // boot: a stale pin from a weaker geocode must not block a delivery.
   try { db.prepare("UPDATE loads SET deliveryLat = NULL, deliveryLng = NULL, pickupLat = NULL, pickupLng = NULL WHERE status = 'active'").run(); } catch { /* columns may not exist on first boot */ }
