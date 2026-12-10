@@ -234,7 +234,10 @@ function serializeLoad(l) {
     progress: loadProgress(l),
     // Road miles for the trip (portal fills this in lazily); the app's
     // My Loads ledger needs it for miles + $0.65/mi pay per load.
-    miles: l.miles ?? null,
+    // Never leak the -1 "route failed" sentinel to clients — the app
+    // gates its ETA on miles > 0, and -1 reads as a real (negative)
+    // distance to anything that doesn't know the sentinel.
+    miles: typeof l.miles === 'number' && l.miles > 0 ? l.miles : null,
   };
 }
 
@@ -243,6 +246,11 @@ function serializeDocument(d) {
     id: d.id,
     kind: d.kind,
     loadId: d.loadId ?? null,
+    // Which stop of a multi-stop load this document belongs to (0-based
+    // index into the load's pickups/deliveries). NULL = legacy upload
+    // from before per-stop sections existed; the app files those under
+    // the last stop of their kind.
+    stopIndex: d.stopIndex ?? null,
     category: d.category ?? null,
     label: d.label ?? null,
     amountCents: d.amountCents ?? null,
@@ -710,6 +718,12 @@ driver.get('/home', (req, res) => {
   if (activeLoad) {
     if (typeof activeLoad.pickupLat !== 'number') void ensurePickupCoords(activeLoad);
     if (typeof activeLoad.deliveryLat !== 'number') void ensureDeliveryCoords(activeLoad);
+    // Same self-heal for road miles (2026-12-10): the app ETA needs
+    // loads.miles, but the only fill used to be the boot backfill —
+    // a load created after boot sat at miles NULL (ETA "—" on Home)
+    // until the next restart. ensureLoadMiles early-returns cheaply
+    // when miles are already known or a failed route has no pins.
+    if (!(typeof activeLoad.miles === 'number' && activeLoad.miles > 0)) void ensureLoadMiles(activeLoad);
   }
   const pendingRequests = db
     .prepare("SELECT COUNT(*) AS c FROM requests WHERE driverId = ? AND status = 'pending'")
@@ -731,6 +745,7 @@ driver.get('/loads/active', (req, res) => {
   if (load) {
     if (typeof load.pickupLat !== 'number') void ensurePickupCoords(load);
     if (typeof load.deliveryLat !== 'number') void ensureDeliveryCoords(load);
+    if (!(typeof load.miles === 'number' && load.miles > 0)) void ensureLoadMiles(load);
   }
   res.json(serializeLoad(load));
 });
@@ -763,6 +778,14 @@ driver.post('/loads/:id/complete', async (req, res) => {
     if (load.status !== 'active') return err(res, 400, 'Only an active load can be completed');
     // Gate 1: the BOL result must be marked first.
     if (!load.bolStatus) return err(res, 400, 'Mark the BOL result first — tap Clean BOL or Wrong BOL.');
+    // Gate 1b (2026-12-10): a delivery BOL document must actually be
+    // on file. bolStatus alone used to suffice, so a load could be
+    // completed with zero paperwork if the result was marked without
+    // ever uploading the BOL.
+    const bolOnFile = db
+      .prepare("SELECT COUNT(*) AS n FROM documents WHERE loadId = ? AND kind = 'delivery_bol'")
+      .get(load.id).n;
+    if (bolOnFile === 0) return err(res, 400, 'Upload the delivery BOL first — Complete unlocks once it is on file.');
     // Gate 2: the driver must be at the delivery location.
     const coords = await ensureDeliveryCoords(load);
     if (coords) {
@@ -814,6 +837,9 @@ driver.post('/loads/:id/bol-status', (req, res) => {
   if (status !== 'clean' && status !== 'wrong') return err(res, 400, 'status must be "clean" or "wrong"');
   const load = db.prepare('SELECT * FROM loads WHERE id = ? AND driverId = ?').get(req.params.id, req.user.id);
   if (!load) return err(res, 404, 'Load not found');
+  // The BOL result belongs to a live load only — flipping it on a
+  // completed/cancelled load rewrites history after the fact.
+  if (load.status !== 'active') return err(res, 400, 'Only an active load can be marked');
   db.prepare('UPDATE loads SET bolStatus = ? WHERE id = ?').run(status, load.id);
   res.json(serializeLoad(db.prepare('SELECT * FROM loads WHERE id = ?').get(load.id)));
 });
@@ -900,6 +926,11 @@ driver.post('/requests', (req, res) => {
   const { type, amountCents, reason, details, truckId } = req.body || {};
   if (!REQUEST_TYPES.includes(type)) return err(res, 400, 'Invalid request type');
   if (!reason) return err(res, 400, 'reason is required');
+  // Money on a request (an advance) flows into Cash Flow when an
+  // admin approves it — reject non-numeric / negative amounts here
+  // instead of letting them reach the books (2026-12-10).
+  if (amountCents != null && amountCents !== '' && (!Number.isFinite(Number(amountCents)) || Number(amountCents) < 0))
+    return err(res, 400, 'amountCents must be a non-negative number');
   if (type === 'unit_change' && truckId) {
     const truck = db.prepare('SELECT * FROM trucks WHERE id = ?').get(truckId);
     if (!truck) return err(res, 404, 'Truck not found');
@@ -1086,28 +1117,48 @@ driver.post('/receipt-amount', upload.single('file'), async (req, res) => {
 });
 
 driver.post('/documents', upload.single('file'), (req, res) => {
-  const { kind, loadId, category, label, amountCents } = req.body || {};
+  const { kind, loadId, category, label, amountCents, stopIndex } = req.body || {};
   if (!req.file) return err(res, 400, 'file is required');
-  if (!DOC_KINDS.includes(kind)) return err(res, 400, 'Invalid document kind');
+  // Multer has already written the upload to disk by the time the
+  // handler validates — a rejected upload must not leave an orphaned
+  // file behind (2026-12-10).
+  const discardUpload = () => {
+    try { fs.unlinkSync(path.join(UPLOADS_DIR, req.file.filename)); } catch { /* already gone */ }
+  };
+  if (!DOC_KINDS.includes(kind)) { discardUpload(); return err(res, 400, 'Invalid document kind'); }
+  // Per-stop paperwork (owner, 2026-12-10): on a multi-stop load each
+  // pickup/delivery section uploads its own BOL. stopIndex is the
+  // 0-based index of that stop within its kind; it is only meaningful
+  // for BOL kinds and is ignored (stored NULL) for everything else.
+  let docStopIndex = null;
+  if ((kind === 'pickup_bol' || kind === 'delivery_bol') && stopIndex != null && stopIndex !== '') {
+    const n = Number(stopIndex);
+    if (Number.isInteger(n) && n >= 0 && n <= 20) docStopIndex = n;
+  }
   let load = null;
   if (loadId) {
     load = db.prepare('SELECT * FROM loads WHERE id = ? AND driverId = ?').get(loadId, req.user.id);
-    if (!load) return err(res, 404, 'Load not found');
+    if (!load) { discardUpload(); return err(res, 404, 'Load not found'); }
   }
+  // Sanitize the money field: a non-numeric or negative amount used to
+  // reach the DB as NaN — store NULL instead (the amount is optional).
+  const amt = amountCents != null && amountCents !== '' ? Number(amountCents) : null;
+  const cleanAmountCents = amt != null && Number.isFinite(amt) && amt >= 0 ? amt : null;
   const fileId = insertFileRow(req.file, 'document', null, req.user.id);
   const id = db
     .prepare(
-      'INSERT INTO documents (kind, loadId, category, label, amountCents, fileId, driverId, createdAt) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      'INSERT INTO documents (kind, loadId, category, label, amountCents, fileId, driverId, createdAt, stopIndex) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
     )
     .run(
       kind,
       load ? load.id : null,
       category ?? null,
       label ?? null,
-      amountCents != null ? Number(amountCents) : null,
+      cleanAmountCents,
       fileId,
       req.user.id,
       now(),
+      docStopIndex,
     ).lastInsertRowid;
   const row = db
     .prepare('SELECT d.*, f.originalFilename, f.mimeType FROM documents d JOIN files f ON f.id = d.fileId WHERE d.id = ?')
@@ -1145,8 +1196,12 @@ driver.delete('/documents/:id', (req, res) => {
     db.prepare('DELETE FROM documents WHERE id = ?').run(doc.id);
     db.prepare('DELETE FROM files WHERE id = ?').run(doc.fileId);
     if ((doc.kind === 'pickup_bol' || doc.kind === 'delivery_bol') && doc.loadId) {
+      // Per-kind (2026-12-10): bolStatus is the DELIVERY BOL's result,
+      // so it stands or falls with the delivery BOLs alone. The old
+      // pooled count let a driver delete every delivery BOL while a
+      // pickup BOL remained and keep the load completable.
       const remaining = db
-        .prepare("SELECT COUNT(*) AS n FROM documents WHERE loadId = ? AND kind IN ('pickup_bol', 'delivery_bol')")
+        .prepare("SELECT COUNT(*) AS n FROM documents WHERE loadId = ? AND kind = 'delivery_bol'")
         .get(doc.loadId).n;
       if (remaining === 0) {
         db.prepare('UPDATE loads SET bolStatus = NULL WHERE id = ?').run(doc.loadId);
@@ -1387,6 +1442,11 @@ driver.post('/location', async (req, res) => {
   const { lat, lng, speedMph, heading } = req.body || {};
   if (typeof lat !== 'number' || typeof lng !== 'number' || !Number.isFinite(lat) || !Number.isFinite(lng))
     return err(res, 400, 'lat and lng are required numbers');
+  // Range-check (2026-12-10): an out-of-range fix (lat 200, lng 999)
+  // used to be stored and then poison progress, the BOL-departure
+  // reminder and the completion geofence fallback.
+  if (lat < -90 || lat > 90 || lng < -180 || lng > 180)
+    return err(res, 400, 'lat and lng are out of range');
   const speed = typeof speedMph === 'number' && Number.isFinite(speedMph) && speedMph >= 0 ? speedMph : null;
   const head = typeof heading === 'number' && Number.isFinite(heading) && heading >= 0 && heading < 360 ? heading : null;
   db.prepare('INSERT INTO locations (driverId, lat, lng, speedMph, heading, updatedAt) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(driverId) DO UPDATE SET lat = excluded.lat, lng = excluded.lng, speedMph = excluded.speedMph, heading = excluded.heading, updatedAt = excluded.updatedAt')
@@ -3927,13 +3987,22 @@ admin.get('/loads', (_req, res) => {
 admin.post('/documents', upload.single('file'), (req, res) => {
   const { kind, loadId, category, label, amountCents } = req.body || {};
   if (!req.file) return err(res, 400, 'file is required');
-  if (!DOC_KINDS.includes(kind)) return err(res, 400, 'Invalid document kind');
+  // Multer already wrote the upload to disk — don't orphan it on a
+  // rejected request (2026-12-10).
+  const discardUpload = () => {
+    try { fs.unlinkSync(path.join(UPLOADS_DIR, req.file.filename)); } catch { /* already gone */ }
+  };
+  if (!DOC_KINDS.includes(kind)) { discardUpload(); return err(res, 400, 'Invalid document kind'); }
   let load = null;
   if (loadId) {
     load = db.prepare('SELECT * FROM loads WHERE id = ?').get(loadId);
-    if (!load) return err(res, 404, 'Load not found');
+    if (!load) { discardUpload(); return err(res, 404, 'Load not found'); }
   }
-  const fileId = insertFileRow(req.file, 'document', null, req.user.id);
+  // The FILE row must belong to the load's driver, not the uploading
+  // admin (2026-12-10): canAccessFile only lets a driver open files
+  // whose driverId is his, so an admin-filed POD used to list fine
+  // for the driver but 403 when he opened it.
+  const fileId = insertFileRow(req.file, 'document', null, load ? load.driverId : null);
   const id = db
     .prepare(
       'INSERT INTO documents (kind, loadId, category, label, amountCents, fileId, driverId, createdAt) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
@@ -4025,6 +4094,10 @@ admin.post('/loads', (req, res) => {
   // delivery-location gate has coordinates by delivery day.
   void ensureDeliveryCoords(db.prepare('SELECT * FROM loads WHERE id = ?').get(id));
   void ensurePickupCoords(db.prepare('SELECT * FROM loads WHERE id = ?').get(id));
+  // Start the road-miles fill at creation too (2026-12-10), so the
+  // app ETA and $0.65/mi math don't wait for a boot backfill or a
+  // driver's Home refresh to learn the route distance.
+  void ensureLoadMiles(db.prepare('SELECT * FROM loads WHERE id = ?').get(id));
   // Tell the driver (fire-and-forget): the stored display ref
   // (LXL-<broker number>) + route — the same 'load_assigned' body the
   // Add-RC auto-load path sends.
@@ -4126,6 +4199,20 @@ admin.post('/loads/:id/edit', (req, res) => {
   }
   if (clean(pickupLocation) && clean(pickupLocation) !== load.pickupLocation) {
     db.prepare('UPDATE loads SET pickupLat = NULL, pickupLng = NULL WHERE id = ?').run(load.id);
+  }
+  // A changed route also invalidates the cached road miles and the
+  // deadhead legs touching this load (2026-12-10): ensureLoadMiles
+  // early-returns any positive miles, so without this the OLD route's
+  // miles — ETA, $0.65/mi pay, Trucks profit — persisted forever
+  // after a route correction.
+  const routeChanged =
+    (clean(pickupLocation) && clean(pickupLocation) !== load.pickupLocation) ||
+    (clean(deliveryLocation) && clean(deliveryLocation) !== load.deliveryLocation);
+  if (routeChanged) {
+    db.prepare('UPDATE loads SET miles = NULL WHERE id = ?').run(load.id);
+    try {
+      db.prepare('DELETE FROM deadhead_legs WHERE fromLoadId = ? OR toLoadId = ?').run(load.id, load.id);
+    } catch { /* deadhead_legs may not exist yet */ }
   }
   // Date & time edits (owner bug report, 2026-11-19: "I edit the
   // load's times and it keeps putting the old time"). The form sends
@@ -4363,8 +4450,11 @@ admin.delete('/documents/:id', (req, res) => {
     db.prepare('DELETE FROM documents WHERE id = ?').run(doc.id);
     db.prepare('DELETE FROM files WHERE id = ?').run(doc.fileId);
     if ((doc.kind === 'pickup_bol' || doc.kind === 'delivery_bol') && doc.loadId) {
+      // Per-kind, matching the driver delete (2026-12-10): bolStatus
+      // is the delivery BOL's result and falls with the delivery
+      // BOLs alone, not a pooled pickup+delivery count.
       const remaining = db
-        .prepare("SELECT COUNT(*) AS n FROM documents WHERE loadId = ? AND kind IN ('pickup_bol', 'delivery_bol')")
+        .prepare("SELECT COUNT(*) AS n FROM documents WHERE loadId = ? AND kind = 'delivery_bol'")
         .get(doc.loadId).n;
       if (remaining === 0) {
         db.prepare('UPDATE loads SET bolStatus = NULL WHERE id = ?').run(doc.loadId);
@@ -5139,7 +5229,19 @@ async function milesCoords(load, kind) {
 // route cannot be resolved gets miles = -1 so it is not retried on
 // every request (the boot backfill gives it one more try per boot).
 async function ensureLoadMiles(load) {
-  if (typeof load.miles === 'number' && load.miles !== 0) return load.miles > 0 ? load.miles : null;
+  if (typeof load.miles === 'number' && load.miles !== 0) {
+    // miles = -1 marks a route that failed to resolve once, so it is
+    // not retried on every request. Exception (2026-12-10): if the
+    // load has since gained BOTH stored route pins (the coords
+    // self-heal stores them after the fact), retry — with both pins
+    // the straight-line fallback alone can always produce miles, so
+    // a load stamped -1 before its pins existed is not stuck at
+    // ETA "—" until the next boot.
+    const hasPins =
+      typeof load.pickupLat === 'number' && typeof load.pickupLng === 'number' &&
+      typeof load.deliveryLat === 'number' && typeof load.deliveryLng === 'number';
+    if (load.miles > 0 || !hasPins) return load.miles > 0 ? load.miles : null;
+  }
   const p = await milesCoords(load, 'pickup');
   const dl = await milesCoords(load, 'delivery');
   let miles = null;
@@ -6128,6 +6230,19 @@ function ensureOtrInvoiceSchema() {
 // as an invented field.
 const OTR_PAYMENT_METHODS = ['ACH', 'Wire', 'BOLT', 'Check'];
 ensureOtrInvoiceSchema();
+
+// Per-stop paperwork (owner, 2026-12-10): documents gain a nullable
+// stopIndex so a BOL uploaded in Delivery 2's section of a multi-stop
+// load stays filed under Delivery 2. Existing rows stay NULL (legacy);
+// downstream consumers select BOLs by kind+loadId only, so the column
+// changes nothing for them.
+function ensureDocumentStopSchema() {
+  try {
+    const cols = db.prepare('PRAGMA table_info(documents)').all().map((c) => c.name);
+    if (cols.length && !cols.includes('stopIndex')) db.exec('ALTER TABLE documents ADD COLUMN stopIndex INTEGER');
+  } catch { /* documents table not ready yet */ }
+}
+ensureDocumentStopSchema();
 
 async function otrApiSend(method, path, jsonBody) {
   const doCall = (t) =>
@@ -11091,6 +11206,10 @@ async function findOrCreateLoadFromRc(fileBuffer, subject, routeOverride, fileNa
     sf.deliveryLocation, sf.deliveryWarehouse, `${dDate}T${sf.deliveryTime}:00`, 'America/Indiana/Indianapolis', sf.deliveryNumber,
     'Created from a rate confirmation', now()).lastInsertRowid;
   load = db.prepare('SELECT * FROM loads WHERE id = ?').get(id);
+  // Start the road-miles fill at creation (2026-12-10), same as the
+  // admin Add Load path — an RC-created load otherwise waits for a
+  // boot backfill or a Home refresh before its ETA can compute.
+  void ensureLoadMiles(load);
   if (driverId) {
     notifyDriver(db, driverId, 'load_assigned', 'New load assigned', `Load ${load.reference}: ${load.pickupLocation} → ${load.deliveryLocation}.`).catch(() => {});
   } else {
@@ -12659,7 +12778,14 @@ app.listen(PORT, () => {
       try {
         // One retry per boot for loads whose route failed last time.
         try { db.prepare("UPDATE loads SET miles = NULL WHERE miles = -1").run(); } catch { /* ignore */ }
-        const rows = db.prepare("SELECT * FROM loads WHERE miles IS NULL AND status != 'cancelled'").all();
+        // Deadhead failures get the same retry (2026-12-10): a -1 leg
+        // used to be cached forever, permanently zeroing that leg's
+        // pay in the My Loads statement after one transient failure.
+        try { db.prepare("DELETE FROM deadhead_legs WHERE miles = -1").run(); } catch { /* ignore */ }
+        // Active loads first (2026-12-10): the queue used to run in
+        // rowid order, so a backlog of historical loads could starve
+        // the driver's CURRENT load (ETA "—") across restarts.
+        const rows = db.prepare("SELECT * FROM loads WHERE miles IS NULL AND status != 'cancelled' ORDER BY CASE WHEN status = 'active' THEN 0 ELSE 1 END, id DESC").all();
         for (const l of rows) { try { await ensureLoadMiles(l); } catch { /* best effort */ } await new Promise((r) => setTimeout(r, 350)); }
       } catch { /* miles column may not exist yet */ }
     })();
