@@ -12747,6 +12747,49 @@ app.listen(PORT, () => {
   setInterval(() => {
     maybeRunDailyRcImport();
   }, RC_DAILY_IMPORT_CHECK_MS);
+  // Tracking watchdog (owner, 2026-12-11): Arsh's phone stopped sending
+  // GPS at 2:21 AM mid-trip and the portal quietly showed "Offline"
+  // with a stale 64 mph for 12 hours — nobody knew tracking had died.
+  // When a driver on an ACTIVE load has sent no fix for over an hour,
+  // tell dispatch once per episode (the meta row stores the fix
+  // timestamp we alerted on; a fresh fix re-arms it).
+  const TRACK_STALE_MS = 60 * 60 * 1000;
+  const checkTrackingWatchdog = () => {
+    try {
+      const rows = db.prepare(
+        `SELECT u.id AS driverId, u.name AS driverName, l.reference AS ref, loc.updatedAt AS updatedAt
+         FROM loads l
+         JOIN users u ON u.id = l.driverId
+         LEFT JOIN locations loc ON loc.driverId = l.driverId
+         WHERE l.status = 'active' AND u.active = 1`,
+      ).all();
+      for (const r of rows) {
+        const key = 'trackAlert:' + r.driverId;
+        const age = r.updatedAt ? Date.now() - Date.parse(r.updatedAt) : Infinity;
+        if (age < TRACK_STALE_MS) {
+          if (getMeta(db, key)) setMeta(db, key, '');
+          continue;
+        }
+        const stamp = r.updatedAt || 'none';
+        if (getMeta(db, key) === stamp) continue;
+        setMeta(db, key, stamp);
+        notifyAdmins(
+          'tracking',
+          'Tracking lost — ' + (r.driverName || 'Driver'),
+          'No GPS update for over an hour on load ' + r.ref + '. Last seen ' +
+            (r.updatedAt
+              ? new Date(r.updatedAt).toLocaleString('en-US', { timeZone: 'America/Chicago' }) + ' CT'
+              : 'never') +
+            ' — the driver may need to reopen the app.',
+          'locations',
+          r.driverId,
+        );
+      }
+    } catch (e) {
+      console.error('[tracking-watchdog] failed', e);
+    }
+  };
+  setInterval(checkTrackingWatchdog, 5 * 60 * 1000);
   void (async () => { await verifyRateConStates(); await repairRateConDates(); await cleanupRateCons(); await removeCancelledScotlynnLoad(); await adjudicateRateCons(); await adjudicateRateCons2(); await adjudicateRateCons3(); await adjudicateRateCons4(); await adjudicateRateCons5(); await adjudicateRateCons6(); await adjudicateRateCons7(); await adjudicateRateCons8(); await adjudicateRateCons9(); await fixIelLoadDates(); await fixTruckPaymentCategories(); await setupFixedTruckPayments(); await fixTransportFundingFixed(); await addRtc528772Load(); await mergeRtc528772Loads(); await fixCircle2661800(); await fixRtc528772Rate(); await fixRtc528772DeliveryTime(); await fixLoad1197586Driver(); await addMissingUberLoads(); await findMissingRcFiles(); await fetchMissingRcFromMailboxes(); await fetchMissingRcFromMailboxes2(); await fetchMissingRcFromMailboxes3(); await addMissingAkashLoads(); await fetchMissingRcFinal(); await removeDispatchSheetLoads(); await fixCashflowReconciliation(); await removeOutlookFactoring2(); await dumpRc528772(); await fetchRc528772(); await fixRc528772Addresses(); await backfillDocDates(); await backfillUnitPlates(); await backfillUnitPlates2(); await dumpCabCardPlateContext(); await setVerifiedPlates(); await fixAtsRc217990(); await fixCavcoRc0017633(); await fixLoad1006203Coords(); await cleanupBolEmailJunk(); await restoreBolDocs20261209(); await cleanup1006203Pickup(); await fixLoad4911185Coords(); })();
   // Active loads KEEP their stored route coords across boots
   // (removed 2026-12-09): the old boot wipe NULLed them on every

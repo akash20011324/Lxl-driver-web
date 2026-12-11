@@ -1643,7 +1643,13 @@ async function viewDashboard(main) {
     const dirs = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'];
     return dirs[Math.round(h / 45) % 8] + ' (' + Math.round(h) + '°)';
   };
-  const speedText = (l) => (typeof l.speedMph === 'number' ? Math.round(l.speedMph) + ' mph' : '—');
+  const speedText = (l) => {
+    const base = typeof l.speedMph === 'number' ? Math.round(l.speedMph) + ' mph' : '—';
+    // A stale fix must not read as live speed (owner, 2026-12-11: an
+    // offline card showed a 12-hour-old 64 mph as if it were current).
+    const stale = typeof l.speedMph === 'number' && l.updatedAt && (Date.now() - Date.parse(l.updatedAt) >= LIVE_MS);
+    return stale ? base + ' (last known)' : base;
+  };
   const renderFleet = (locList, driverList) => {
     const el = document.getElementById('dashFleet');
     if (!el) return;
@@ -4927,7 +4933,13 @@ async function viewLocations(main) {
     const dirs = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'];
     return dirs[Math.round(h / 45) % 8] + ' (' + Math.round(h) + '°)';
   };
-  const speedText = (l) => (typeof l.speedMph === 'number' ? Math.round(l.speedMph) + ' mph' : '—');
+  const speedText = (l) => {
+    const base = typeof l.speedMph === 'number' ? Math.round(l.speedMph) + ' mph' : '—';
+    // A stale fix must not read as live speed (owner, 2026-12-11: an
+    // offline card showed a 12-hour-old 64 mph as if it were current).
+    const stale = typeof l.speedMph === 'number' && l.updatedAt && (Date.now() - Date.parse(l.updatedAt) >= LIVE_MS);
+    return stale ? base + ' (last known)' : base;
+  };
   const isLive = (l) => !!(l && l.updatedAt && (Date.now() - Date.parse(l.updatedAt) < LIVE_MS));
   const fmtMiles = (v) => Number(v).toLocaleString('en-US');
   // Clicking a driver card selects that driver: the card lights up gold,
@@ -5006,7 +5018,7 @@ async function viewLocations(main) {
     return '<article class="loc-card' + (selectedDriverId !== null && l.driverId === selectedDriverId ? ' selected' : '') + '" data-driver-id="' + l.driverId + '" data-search="' + esc(search) + '">' +
       '<div class="loc-card-head"><div class="loc-card-id"><h3>' + esc(l.driverName || ('Driver ' + l.driverId)) + '</h3><div class="loc-units">' + esc(units) + '</div></div>' +
       '<span class="status-pill' + (live ? '' : ' off') + '"><span class="dot"></span>' + (live ? 'Driving' : 'Offline') + '</span></div>' +
-      '<div class="loc-speed"><span class="loc-speed-num">' + (typeof l.speedMph === 'number' ? Math.round(l.speedMph) : '—') + '</span><span class="loc-speed-unit">mph</span><span class="loc-speed-label">SPEED</span></div>' +
+      '<div class="loc-speed"><span class="loc-speed-num"' + (live ? '' : ' style="opacity:.35"') + '>' + (typeof l.speedMph === 'number' ? Math.round(l.speedMph) : '—') + '</span><span class="loc-speed-unit"' + (live ? '' : ' style="opacity:.35"') + '>mph</span><span class="loc-speed-label">' + (live ? 'SPEED' : 'LAST SPEED') + '</span></div>' +
       '<div class="loc-meta">' +
         '<div><span class="k">Near</span><span class="city-slot" data-city-lat="' + esc(l.lat) + '" data-city-lng="' + esc(l.lng) + '">Locating…</span></div>' +
         '<div><span class="k">Coordinates</span>' + esc(Number(l.lat).toFixed(5)) + ', ' + esc(Number(l.lng).toFixed(5)) + '</div>' +
