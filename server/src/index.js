@@ -207,6 +207,17 @@ function currentLoadForDriver(driverId) {
     .get(driverId);
 }
 
+// The load AFTER the current one (owner, 2026-12-12): the next row
+// of the same ordering that picks the current load. Home shows it in
+// the small Next Load box — display-only; it becomes the current
+// load only when the earlier one is completed (load-order rule).
+function nextLoadForDriver(driverId, currentLoad) {
+  if (!currentLoad) return null;
+  return db
+    .prepare("SELECT * FROM loads WHERE driverId = ? AND status = 'active' AND id != ? ORDER BY createdAt ASC, id ASC LIMIT 1")
+    .get(driverId, currentLoad.id);
+}
+
 function serializeLoad(l) {
   if (!l) return null;
   return {
@@ -739,6 +750,7 @@ driver.get('/home', (req, res) => {
     truck: serializeTruck(truck),
     trailer: serializeTrailer(trailer),
     activeLoad: serializeLoad(activeLoad),
+    nextLoad: serializeLoad(nextLoadForDriver(req.user.id, activeLoad)),
     pendingRequests,
     unreadMessages,
   });
