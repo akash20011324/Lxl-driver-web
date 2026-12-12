@@ -5409,6 +5409,17 @@ async function viewRateCons(main) {
     '<div class="form-actions"><button class="btn" type="submit">Upload</button></div>' +
     '<p id="rcResult" class="small mt"></p></form>' +
     '</div>' +
+    '<div class="card"><h2>From Outlook email</h2>' +
+    (outlook && outlook.configured
+      ? (outlook.connected
+        ? '<p class="small">Connected as <strong>' + esc(outlook.email || '') + '</strong> — pick the RC email, then the file.</p>' +
+          '<div class="form-actions"><button class="btn btn-sm" id="outlookPick">Pick from Outlook</button> <button class="btn btn-sm" id="rcImportAll">Import ALL rate confirmations</button> <button class="btn btn-ghost btn-sm" id="outlookDisconnect">Disconnect</button></div>' +
+          '<p id="rcImportStatus" class="small mt"></p>'
+        : '<p class="small muted">Connect your Outlook mailbox — then the RC comes straight from the email you pick, no downloading.</p>' +
+          '<div class="form-actions"><button class="btn btn-sm" id="outlookConnect">Connect Outlook</button></div>')
+      : '<p class="small muted">Outlook email is not set up on the server yet.</p>') +
+    '<div id="outlookPicker" style="display:none" class="mt"></div>' +
+    '<p id="outlookChosen" class="small mt"></p></div></div>' +
     '<div id="rcEditWrap" style="display:none\">' +
     '<div class="card"><h2>Edit rate confirmation</h2>' +
     '<form id="rcEditForm">' +
@@ -5435,17 +5446,6 @@ async function viewRateCons(main) {
     '<div class="form-actions"><button class="btn" type="submit">Save changes</button> <button class="btn btn-ghost" type="button" id="rcECancel">Cancel</button></div>' +
     '<p id="rcEResult" class="small mt"></p></form>' +
     '</div></div>' +
-    '<div class="card"><h2>From Outlook email</h2>' +
-    (outlook && outlook.configured
-      ? (outlook.connected
-        ? '<p class="small">Connected as <strong>' + esc(outlook.email || '') + '</strong> — pick the RC email, then the file.</p>' +
-          '<div class="form-actions"><button class="btn btn-sm" id="outlookPick">Pick from Outlook</button> <button class="btn btn-sm" id="rcImportAll">Import ALL rate confirmations</button> <button class="btn btn-ghost btn-sm" id="outlookDisconnect">Disconnect</button></div>' +
-          '<p id="rcImportStatus" class="small mt"></p>'
-        : '<p class="small muted">Connect your Outlook mailbox — then the RC comes straight from the email you pick, no downloading.</p>' +
-          '<div class="form-actions"><button class="btn btn-sm" id="outlookConnect">Connect Outlook</button></div>')
-      : '<p class="small muted">Outlook email is not set up on the server yet.</p>') +
-    '<div id="outlookPicker" style="display:none" class="mt"></div>' +
-    '<p id="outlookChosen" class="small mt"></p></div></div>' +
     '<div class="card"><div class="rc-search"><input id="rcSearch" type="search" placeholder="Search rate confirmations — reference, broker, route…"></div><div class="rc-rows">' +
     list.map(r => '<div class="rc-row" data-rc-row>' +
       '<span class="rc-chip">' + esc(chipOf(r.broker)) + '</span>' +
