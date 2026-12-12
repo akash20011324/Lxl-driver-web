@@ -1540,6 +1540,24 @@ function startLiveRefresh() {
 }
 
 /* ---------- Dashboard ---------- */
+// Rate con per load, keyed by load id: a row linked by loadId wins;
+// otherwise fall back to a REFERENCE match — the same rule the server
+// uses (factoringRateConFor). Arsh's Dashboard card showed no rate
+// chip for LXL-4909917-1 ($8,800) because its RC matched the load by
+// reference only (loadId NULL/stale), so a loadId-only map never had
+// an entry for it (owner, 2026-12-12).
+function buildRcByLoad(rcs, loads) {
+  const map = {};
+  const list = Array.isArray(rcs) ? rcs : [];
+  list.forEach(r => { if (r.loadId != null && r.rateCents != null) map[r.loadId] = r; });
+  (Array.isArray(loads) ? loads : []).forEach(l => {
+    if (!l || map[l.id] != null || !l.reference) return;
+    const match = list.find(r => r.reference === l.reference && r.rateCents != null);
+    if (match) map[l.id] = match;
+  });
+  return map;
+}
+
 async function viewDashboard(main) {
   // Google Maps has no .remove(); dropping the reference is enough — the
   // old container is discarded with innerHTML on every view switch.
@@ -1568,8 +1586,7 @@ async function viewDashboard(main) {
   const pendingReq = count('pendingRequests', list.reduce((n, d) => n + (Number(d.pendingRequests) || 0), 0));
   const activeLoadByDriver = {};
   loadList.forEach(l => { if (l.status === 'active' && l.driverId != null) activeLoadByDriver[l.driverId] = l; });
-  const rcByLoad = {};
-  (Array.isArray(rcs) ? rcs : []).forEach(r => { if (r.loadId != null && r.rateCents != null) rcByLoad[r.loadId] = r; });
+  const rcByLoad = buildRcByLoad(rcs, loadList);
   const locByDriver = {};
   (Array.isArray(locs) ? locs : []).forEach(l => { locByDriver[l.driverId] = l; });
   const LIVE_MS = 15 * 60 * 1000;
@@ -1736,8 +1753,7 @@ async function viewDashboard(main) {
       const loadList2 = Array.isArray(loads2) ? loads2 : [];
       const activeLoadByDriver2 = {};
       loadList2.forEach(l => { if (l.status === 'active' && l.driverId != null) activeLoadByDriver2[l.driverId] = l; });
-      const rcByLoad2 = {};
-      (Array.isArray(rcs2) ? rcs2 : []).forEach(r => { if (r.loadId != null && r.rateCents != null) rcByLoad2[r.loadId] = r; });
+      const rcByLoad2 = buildRcByLoad(rcs2, loadList2);
       const locByDriver2 = {};
       (Array.isArray(locs2) ? locs2 : []).forEach(l => { locByDriver2[l.driverId] = l; });
       const locList = Array.isArray(locs2) ? locs2 : [];
@@ -3030,8 +3046,7 @@ async function viewLoads(main) {
   ensureLoadsBgLayer();
   const [loads, drivers, rcs] = await Promise.all([api('/api/admin/loads'), api('/api/admin/drivers'), api('/api/admin/rate-confirmations').catch(() => [])]);
   state.driversCache = Array.isArray(drivers) ? drivers : [];
-  const rcByLoad = {};
-  (Array.isArray(rcs) ? rcs : []).forEach((r) => { if (r.loadId != null && r.rateCents != null) rcByLoad[r.loadId] = r; });
+  const rcByLoad = buildRcByLoad(rcs, loads);
   if (state.loadsFolder === null) { renderLoadsFolders(main, Array.isArray(loads) ? loads : [], state.driversCache, rcByLoad); return; }
   const driverOptions = (sel) =>
     state.driversCache.map((d) => '<option value="' + d.id + '"' + (String(d.id) === String(sel) ? ' selected' : '') + '>' + esc(d.name) + '</option>').join('');
@@ -3047,6 +3062,8 @@ async function viewLoads(main) {
     '<label>Driver<select id="al-driver" required>' + driverOptions(state.loadsFolder !== 'unassigned' ? state.loadsFolder : undefined) + '</select></label>' +
     '<label>Reference<input id="al-ref" required placeholder="e.g. LXL-1001"></label>' +
     '<div id="al-pickups"><div class="al-stop-block">' +
+    '<div style="display:flex;justify-content:space-between;align-items:center"><strong>Pickup 1</strong>' +
+    '<button class="btn btn-ghost btn-sm" type="button" data-remove-stop>Remove</button></div>' +
     '<label>Pickup location<input id="al-pickup" class="al-s-loc" required placeholder="City, ST or full address"></label>' +
     '<label>Pickup warehouse name <span class="muted">(optional)</span><input id="al-pickup-wh" class="al-s-wh" placeholder="e.g. Walmart DC 6048"></label>' +
     '<label>Pickup date &amp; time<input id="al-pickup-at" class="al-s-at" type="datetime-local" required></label>' +
@@ -3054,6 +3071,8 @@ async function viewLoads(main) {
     '</div></div>' +
     '<div style="text-align:right;margin:2px 0 10px"><button class="btn btn-sm" type="button" id="al-add-pickup">+ Pickup</button></div>' +
     '<div id="al-deliveries"><div class="al-stop-block">' +
+    '<div style="display:flex;justify-content:space-between;align-items:center"><strong>Delivery 1</strong>' +
+    '<button class="btn btn-ghost btn-sm" type="button" data-remove-stop>Remove</button></div>' +
     '<label>Delivery location<input id="al-delivery" class="al-s-loc" required placeholder="City, ST or full address"></label>' +
     '<label>Delivery warehouse name <span class="muted">(optional)</span><input id="al-delivery-wh" class="al-s-wh" placeholder="e.g. Costco Depot"></label>' +
     '<label>Delivery date &amp; time<input id="al-delivery-at" class="al-s-at" type="datetime-local" required></label>' +
@@ -3121,6 +3140,14 @@ async function viewLoads(main) {
     const block = btn.closest('.al-stop-block');
     const container = block.parentElement;
     const kind = container.id === 'al-pickups' ? 'pickup' : 'delivery';
+    // Per-stop remove (owner, 2026-12-12): EVERY stop block — the
+    // first one included — carries its own Remove that removes
+    // exactly that stop. The last remaining stop of a kind stays:
+    // a load must keep at least one pickup and one delivery.
+    if (container.querySelectorAll('.al-stop-block').length <= 1) {
+      toast('A load needs at least one ' + kind + '.', 'err');
+      return;
+    }
     block.remove();
     renumberStops(container.id, kind);
   });
@@ -3192,14 +3219,23 @@ async function viewLoads(main) {
     driverSel.required = false;
     driverSel.value = l.driverId != null ? String(l.driverId) : '';
     document.getElementById('al-ref').value = l.reference || '';
-    document.getElementById('al-pickup').value = l.pickupLocation || '';
-    document.getElementById('al-pickup-wh').value = l.pickupWarehouse || '';
-    document.getElementById('al-pickup-at').value = toLocalInput(l.pickupAt, l.pickupTimezone);
-    document.getElementById('al-pickup-no').value = l.pickupNumber || '';
-    document.getElementById('al-delivery').value = l.deliveryLocation || '';
-    document.getElementById('al-delivery-wh').value = l.deliveryWarehouse || '';
-    document.getElementById('al-delivery-at').value = toLocalInput(l.deliveryAt, l.deliveryTimezone);
-    document.getElementById('al-delivery-no').value = l.deliveryNumber || '';
+    // Fill by block POSITION, not by input id (owner, 2026-12-12):
+    // any stop block — the primary ones included — can have been
+    // removed earlier in the session, which would orphan the ids.
+    // At this point the form holds exactly one block of each kind:
+    // the first pickup block carries the load's pickup fields and
+    // the last delivery block its delivery fields.
+    const fillStopBlock = (block, loc, wh, at, tz, no) => {
+      if (!block) return;
+      block.querySelector('.al-s-loc').value = loc || '';
+      block.querySelector('.al-s-wh').value = wh || '';
+      block.querySelector('.al-s-at').value = toLocalInput(at, tz);
+      block.querySelector('.al-s-no').value = no || '';
+    };
+    const pBlocks = document.querySelectorAll('#al-pickups .al-stop-block');
+    fillStopBlock(pBlocks[0], l.pickupLocation, l.pickupWarehouse, l.pickupAt, l.pickupTimezone, l.pickupNumber);
+    const dBlocks = document.querySelectorAll('#al-deliveries .al-stop-block');
+    fillStopBlock(dBlocks[dBlocks.length - 1], l.deliveryLocation, l.deliveryWarehouse, l.deliveryAt, l.deliveryTimezone, l.deliveryNumber);
     document.getElementById('al-notes').value = l.notes || '';
     // Multi-stop loads: rebuild the extra stop blocks. Extra pickups
     // append after Pickup 1; extra deliveries go BEFORE the final
@@ -3330,6 +3366,17 @@ async function viewDocuments(main) {
       return folderCardHtml(d.id, d.name, folderUnitsSub(units, d.id),
         folderStatHtml('Loads', mine.length) + folderStatHtml('Documents', docCount));
     });
+    // Documents belong to the LOAD (owner, 2026-12-12): a load with
+    // no driver must not vanish from Documents — it gets an
+    // Unassigned folder, same as the Loads page, so its paperwork
+    // stays visible (and intact) until it is reassigned.
+    const unassignedLoads = allLoads.filter((l) => !l.driverId);
+    if (unassignedLoads.length) {
+      const unIds = new Set(unassignedLoads.map((l) => l.id));
+      const unDocCount = allDocs.filter((x) => x.loadId != null && unIds.has(x.loadId)).length;
+      cards.push(folderCardHtml('unassigned', 'Unassigned', 'Loads with no driver yet',
+        folderStatHtml('Loads', unassignedLoads.length) + folderStatHtml('Documents', unDocCount)));
+    }
     renderFolderList(main, 'Documents', 'Pick a driver to open his documents.', cards.join(''), (key) => {
       state.docsFolder = key;
       viewDocuments(main);
@@ -3342,9 +3389,10 @@ async function viewDocuments(main) {
     seal: { kinds: ['seal_picture'], label: 'Seal Pictures', empty: 'No seal pictures yet' },
     load: { kinds: ['load_picture'], label: 'Load Pictures', empty: 'No load pictures yet' },
     fuel: { kinds: ['fuel_receipt', 'receipt'], label: 'Fuel Receipts', empty: 'No fuel receipts yet' },
+    expenses: { kinds: ['receipt', 'fuel_receipt'], label: 'Expenses', empty: 'No expense receipts yet' },
     delivery: { kinds: ['delivery_bol'], label: 'Delivery BOL', empty: 'No delivery BOL yet' },
   };
-  const TYPE_ORDER = ['pickup', 'unit', 'seal', 'load', 'fuel', 'delivery'];
+  const TYPE_ORDER = ['pickup', 'unit', 'seal', 'load', 'fuel', 'expenses', 'delivery'];
   const docList = (Array.isArray(docs) ? docs : []).filter(d => d.loadId != null && TYPE_ORDER.some(t => KINDS[t].kinds.includes(d.kind)));
   const loadList = (Array.isArray(loads) ? loads : []).filter(l => l && l.reference);
   const byLoad = new Map();
@@ -3364,8 +3412,11 @@ async function viewDocuments(main) {
     return 0;
   };
   const shownAll = loadList.slice().sort((a, b) => tripTime(b) - tripTime(a));
-  const shown = shownAll.filter((l) => String(l.driverId) === String(state.docsFolder));
+  const shown = state.docsFolder === 'unassigned'
+    ? shownAll.filter((l) => !l.driverId)
+    : shownAll.filter((l) => String(l.driverId) === String(state.docsFolder));
   const folderDriverName = (() => {
+    if (state.docsFolder === 'unassigned') return 'Unassigned';
     const d = (Array.isArray(folderDrivers) ? folderDrivers : []).find((x) => String(x.id) === String(state.docsFolder));
     return d ? d.name : 'Driver';
   })();
@@ -3386,7 +3437,28 @@ async function viewDocuments(main) {
   for (const d of expenseDocs) docById.set(d.id, d);
   const selected = new Set();
   const shortPlace = (a) => (a || '').split(',').pop().replace(/\s*\d{5}(-\d{4})?\s*$/, '').trim();
-  const typeDocs = (loadId, t) => (byLoad.get(loadId) || []).filter(d => KINDS[t].kinds.includes(d.kind));
+  // Fuel vs Expenses split (owner, 2026-12-12): the app files every
+  // receipt as kind 'fuel_receipt' with the category the driver
+  // picked at upload. Fuel receipts show in the Fuel section ONLY;
+  // every other picked category (scale ticket, truck wash, tolls,
+  // parking, repairs, other…) shows in the Expenses section. A bare
+  // 'receipt'-kind document counts as an expense (the same
+  // convention as the no-load Expenses card below); a category-less
+  // 'fuel_receipt' is fuel (portal fuel uploads carry no category).
+  const isReceiptKind = (d) => d.kind === 'fuel_receipt' || d.kind === 'receipt';
+  const isFuelReceiptDoc = (d) => {
+    if (!isReceiptKind(d)) return false;
+    const cat = String(d.category || '').trim().toLowerCase();
+    if (cat === 'fuel') return true;
+    if (cat !== '') return false;
+    return d.kind === 'fuel_receipt';
+  };
+  const typeDocs = (loadId, t) => {
+    const all = byLoad.get(loadId) || [];
+    if (t === 'fuel') return all.filter(isFuelReceiptDoc);
+    if (t === 'expenses') return all.filter(d => isReceiptKind(d) && !isFuelReceiptDoc(d));
+    return all.filter(d => KINDS[t].kinds.includes(d.kind));
+  };
   // Nothing opens by itself — every panel stays closed until its
   // type button is tapped (owner's rule, 2026-11-15).
   const openKey = null;
@@ -3396,7 +3468,8 @@ async function viewDocuments(main) {
     return '<div class="doc-row"><input type="checkbox" data-doc-check="' + d.id + '">' +
       '<div class="doc-row-main"><div class="doc-row-title">' + esc(d.label || d.filename || '—') + '</div>' +
       '<div class="muted small">' + esc(meta) + '</div></div>' +
-      '<button class="btn btn-ghost btn-sm" data-doc-view="' + d.id + '">View</button></div>';
+      '<button class="btn btn-ghost btn-sm" data-doc-view="' + d.id + '">View</button>' +
+      '<button class="btn btn-ghost btn-sm" data-doc-dl="' + d.id + '">Download</button></div>';
   };
   const panelHtml = (load, t) => {
     const items = typeDocs(load.id, t);
@@ -3518,6 +3591,13 @@ async function viewDocuments(main) {
   main.querySelectorAll('[data-doc-view]').forEach(b => b.addEventListener('click', () => {
     const d = docById.get(Number(b.dataset.docView));
     if (d) downloadFile(d.url, d.filename, true, d.mimeType);
+  }));
+  // Download (owner, 2026-12-12): next to View in EVERY document
+  // section — saves the actual file (download-token route inside
+  // downloadFile) instead of opening the viewer.
+  main.querySelectorAll('[data-doc-dl]').forEach(b => b.addEventListener('click', () => {
+    const d = docById.get(Number(b.dataset.docDl));
+    if (d) downloadFile(d.url, d.filename, false, d.mimeType);
   }));
 
   setDocsCompactHandler((e) => {
@@ -5329,6 +5409,32 @@ async function viewRateCons(main) {
     '<div class="form-actions"><button class="btn" type="submit">Upload</button></div>' +
     '<p id="rcResult" class="small mt"></p></form>' +
     '</div>' +
+    '<div id="rcEditWrap" style="display:none\">' +
+    '<div class="card"><h2>Edit rate confirmation</h2>' +
+    '<form id="rcEditForm">' +
+    '<div class="form-row">' +
+    '<div class="field"><label>Broker</label><input type="text" id="rcEBroker" autocomplete="off"></div>' +
+    '<div class="field"><label>Load number</label><input type="text" id="rcEReference" autocomplete="off"></div>' +
+    '<div class="field"><label>Amount</label><input type="number" id="rcEAmount" min="0" step="0.01"></div>' +
+    '</div>' +
+    '<div class="form-row">' +
+    '<div class="field"><label>Pickup city</label><input type="text" id="rcEPickupCity" autocomplete="off"></div>' +
+    '<div class="field"><label>Pickup state</label><input type="text" id="rcEPickupState" maxlength="2" autocomplete="off"></div>' +
+    '<div class="field"><label>Pickup ZIP</label><input type="text" id="rcEPickupZip" autocomplete="off"></div>' +
+    '</div>' +
+    '<div class="form-row">' +
+    '<div class="field"><label>Delivery city</label><input type="text" id="rcEDeliveryCity" autocomplete="off"></div>' +
+    '<div class="field"><label>Delivery state</label><input type="text" id="rcEDeliveryState" maxlength="2" autocomplete="off"></div>' +
+    '<div class="field"><label>Delivery ZIP</label><input type="text" id="rcEDeliveryZip" autocomplete="off"></div>' +
+    '</div>' +
+    '<div class="form-row">' +
+    '<div class="field"><label>Pickup date</label><input type="date" id="rcEPickupDate"></div>' +
+    '<div class="field"><label>Delivery date</label><input type="date" id="rcEDeliveryDate"></div>' +
+    '</div>' +
+    '<p class="small muted">Edits this rate confirmation only — the load itself does not change. City/ZIP are pre-filled from the linked load when the RC row has none saved.</p>' +
+    '<div class="form-actions"><button class="btn" type="submit">Save changes</button> <button class="btn btn-ghost" type="button" id="rcECancel">Cancel</button></div>' +
+    '<p id="rcEResult" class="small mt"></p></form>' +
+    '</div></div>' +
     '<div class="card"><h2>From Outlook email</h2>' +
     (outlook && outlook.configured
       ? (outlook.connected
@@ -5351,6 +5457,7 @@ async function viewRateCons(main) {
       '<span class="rc-rate"><button type="button" class="rc-rate-btn" data-rc-rate="' + r.id + '" title="Click to correct the amount">' + (r.rateCents != null ? fmtMoney(r.rateCents) : 'Add amount') + '</button></span>' +
       '<span class="rc-btns"><button class="btn btn-ghost btn-sm" data-rc-view="' + r.id + '">View</button> ' +
       '<button class="btn btn-ghost btn-sm" data-rc-dl="' + r.id + '">Download</button> ' +
+      '<button class="btn btn-ghost btn-sm" data-rc-edit="' + r.id + '">Edit</button> ' +
       '<button class="btn btn-danger btn-sm" data-rc-del="' + r.id + '">Delete</button></span></div>').join('') +
     '</div><p class="empty" id="rcNoMatch" style="display:none">No rate confirmations match your search.</p>' + (list.length ? '' : '<p class="empty">No rate confirmations yet.</p>') + '</div></div>';
 
@@ -5800,6 +5907,73 @@ async function viewRateCons(main) {
     const r = list.find(x => String(x.id) === b.dataset.rcDl);
     if (r && r.url) downloadFile(r.url, r.filename, false, r.mimeType);
   }));
+  // Edit (owner, 2026-12-12): edits the rate_confirmations ROW
+  // itself — broker, load number, route city/state/ZIP, dates and
+  // rate — through the extended PATCH route. The linked load is a
+  // separate surface and is NOT changed here.
+  let rcEditId = null;
+  const rcEditWrap = document.getElementById('rcEditWrap');
+  const rcCityOf = (a) => {
+    const p = (a || '').split(',').map(s => s.trim()).filter(Boolean);
+    if (p.length >= 2) return p[p.length - 2];
+    return (p[0] || '').replace(/\s+[A-Za-z]{2}\s+\d{5}.*$/, '').trim();
+  };
+  const rcZipOf = (a) => { const m = (a || '').match(/\b(\d{5})(?:-\d{4})?\s*$/); return m ? m[1] : ''; };
+  main.querySelectorAll('[data-rc-edit]').forEach(b => b.addEventListener('click', () => {
+    const r = list.find(x => String(x.id) === b.dataset.rcEdit);
+    if (!r || !rcEditWrap) return;
+    rcEditId = r.id;
+    const linked = loadList.find(l => String(l.id) === String(r.loadId)) || loadList.find(l => l.reference === r.reference);
+    const set = (id, v) => { const el = document.getElementById(id); if (el) el.value = v == null ? '' : v; };
+    set('rcEBroker', r.broker || '');
+    set('rcEReference', r.reference || '');
+    set('rcEAmount', r.rateCents != null ? (r.rateCents / 100) : '');
+    set('rcEPickupCity', r.pickupCity || (linked ? rcCityOf(linked.pickupLocation) : ''));
+    set('rcEPickupState', r.pickupState || '');
+    set('rcEPickupZip', r.pickupZip || (linked ? rcZipOf(linked.pickupLocation) : ''));
+    set('rcEDeliveryCity', r.deliveryCity || (linked ? rcCityOf(linked.deliveryLocation) : ''));
+    set('rcEDeliveryState', r.deliveryState || '');
+    set('rcEDeliveryZip', r.deliveryZip || (linked ? rcZipOf(linked.deliveryLocation) : ''));
+    set('rcEPickupDate', (r.pickupDate || '').slice(0, 10));
+    set('rcEDeliveryDate', (r.deliveryDate || '').slice(0, 10));
+    const res = document.getElementById('rcEResult');
+    if (res) res.textContent = '';
+    rcEditWrap.style.display = '';
+    rcEditWrap.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }));
+  const rcECancel = document.getElementById('rcECancel');
+  if (rcECancel) rcECancel.addEventListener('click', () => { rcEditId = null; if (rcEditWrap) rcEditWrap.style.display = 'none'; });
+  const rcEditForm = document.getElementById('rcEditForm');
+  if (rcEditForm) rcEditForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    if (rcEditId == null) return;
+    const val = (id) => { const el = document.getElementById(id); return el ? el.value.trim() : ''; };
+    const reference = val('rcEReference');
+    if (!reference) { toast('Load number is required.', 'err'); return; }
+    const body = {
+      broker: val('rcEBroker'),
+      reference,
+      pickupCity: val('rcEPickupCity'),
+      pickupState: val('rcEPickupState'),
+      pickupZip: val('rcEPickupZip'),
+      deliveryCity: val('rcEDeliveryCity'),
+      deliveryState: val('rcEDeliveryState'),
+      deliveryZip: val('rcEDeliveryZip'),
+      pickupDate: val('rcEPickupDate') || null,
+      deliveryDate: val('rcEDeliveryDate') || null,
+    };
+    const amt = val('rcEAmount');
+    if (amt !== '') {
+      const dollars = Number(amt);
+      if (!Number.isFinite(dollars) || dollars < 0) { toast('Amount must be a number of dollars.', 'err'); return; }
+      body.rateCents = Math.round(dollars * 100);
+    }
+    try {
+      await api('/api/admin/rate-confirmations/' + rcEditId, { method: 'PATCH', body: JSON.stringify(body) });
+      toast('Rate confirmation updated.', 'ok');
+      renderAdminView('ratecons');
+    } catch (err) { showError(err); }
+  });
   main.querySelectorAll('[data-rc-del]').forEach(b => b.addEventListener('click', async () => {
     if (!(await confirmModal({ title: 'Delete rate confirmation', message: 'Delete this rate confirmation? Its load will be cancelled and deleted too, and neither one will come back. This can\'t be undone.', confirmLabel: 'Delete', danger: true }))) return;
     try { await api('/api/admin/rate-confirmations/' + b.dataset.rcDel, { method: 'DELETE' }); toast('Rate confirmation deleted.', 'ok'); renderAdminView('ratecons'); }

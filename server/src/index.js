@@ -411,6 +411,10 @@ function serializeRateCon(r) {
     reference: r.reference,
     loadId: r.loadId ?? null,
     broker: r.broker ?? null,
+    pickupCity: r.pickupCity ?? null,
+    pickupZip: r.pickupZip ?? null,
+    deliveryCity: r.deliveryCity ?? null,
+    deliveryZip: r.deliveryZip ?? null,
     pickupState: r.pickupState,
     deliveryState: r.deliveryState,
     pickupDate: r.pickupDate,
@@ -1042,9 +1046,18 @@ driver.get('/documents', (req, res) => {
   const { loadId } = req.query;
   let rows;
   if (loadId) {
+    // Documents belong to the LOAD, not to whoever happened to upload
+    // them (owner, 2026-12-12): filtering by the document's stored
+    // driverId made every BOL / receipt / picture vanish for the new
+    // driver after an unassign + reassign, because the rows still
+    // carried the previous driver's id (or NULL for dispatch uploads
+    // filed while the load was unassigned). The load's CURRENT driver
+    // sees the load's full paperwork; anyone else gets nothing.
+    const load = db.prepare('SELECT id, driverId FROM loads WHERE id = ?').get(loadId);
+    if (!load || load.driverId !== req.user.id) return res.json([]);
     rows = db
-      .prepare('SELECT d.*, f.originalFilename, f.mimeType FROM documents d JOIN files f ON f.id = d.fileId WHERE d.driverId = ? AND d.loadId = ? ORDER BY d.createdAt DESC, d.id DESC')
-      .all(req.user.id, loadId);
+      .prepare('SELECT d.*, f.originalFilename, f.mimeType FROM documents d JOIN files f ON f.id = d.fileId WHERE d.loadId = ? ORDER BY d.createdAt DESC, d.id DESC')
+      .all(loadId);
   } else {
     rows = db
       .prepare('SELECT d.*, f.originalFilename, f.mimeType FROM documents d JOIN files f ON f.id = d.fileId WHERE d.driverId = ? ORDER BY d.createdAt DESC, d.id DESC')
@@ -1128,10 +1141,13 @@ driver.post('/documents', upload.single('file'), (req, res) => {
   if (!DOC_KINDS.includes(kind)) { discardUpload(); return err(res, 400, 'Invalid document kind'); }
   // Per-stop paperwork (owner, 2026-12-10): on a multi-stop load each
   // pickup/delivery section uploads its own BOL. stopIndex is the
-  // 0-based index of that stop within its kind; it is only meaningful
-  // for BOL kinds and is ignored (stored NULL) for everything else.
+  // 0-based index of that stop within its kind. Extended 2026-12-12
+  // to the pickup-stage picture kinds (unit / seal / load) so every
+  // pickup carries its own full document set, exactly like
+  // deliveries; still ignored (stored NULL) for everything else.
   let docStopIndex = null;
-  if ((kind === 'pickup_bol' || kind === 'delivery_bol') && stopIndex != null && stopIndex !== '') {
+  const STOP_INDEX_KINDS = ['pickup_bol', 'delivery_bol', 'unit_picture', 'seal_picture', 'load_picture'];
+  if (STOP_INDEX_KINDS.includes(kind) && stopIndex != null && stopIndex !== '') {
     const n = Number(stopIndex);
     if (Number.isInteger(n) && n >= 0 && n <= 20) docStopIndex = n;
   }
@@ -1190,7 +1206,14 @@ driver.post('/documents', upload.single('file'), (req, res) => {
 driver.delete('/documents/:id', (req, res) => {
   const doc = db.prepare('SELECT * FROM documents WHERE id = ?').get(req.params.id);
   if (!doc) return err(res, 404, 'Document not found');
-  if (doc.driverId !== req.user.id) return err(res, 403, 'Forbidden');
+  // Own uploads, plus documents on a load currently assigned to the
+  // driver (documents belong to the load — see GET /documents).
+  let allowed = doc.driverId === req.user.id;
+  if (!allowed && doc.loadId != null) {
+    const load = db.prepare('SELECT driverId FROM loads WHERE id = ?').get(doc.loadId);
+    allowed = !!load && load.driverId === req.user.id;
+  }
+  if (!allowed) return err(res, 403, 'Forbidden');
   const file = getFileRow(doc.fileId);
   withTransaction(db, () => {
     db.prepare('DELETE FROM documents WHERE id = ?').run(doc.id);
@@ -6244,6 +6267,24 @@ function ensureDocumentStopSchema() {
 }
 ensureDocumentStopSchema();
 
+// Rate-con row editing (owner, 2026-12-12): the Rate Confirmations
+// list gets an Edit button covering the same fields as the upload
+// correction boxes. The row itself only ever carried pickup/delivery
+// STATE + dates; city and ZIP lived only in the linked load's
+// locations, so the row gains its own nullable city/ZIP columns.
+// Existing rows stay NULL (the portal edit form pre-fills city/ZIP
+// from the linked load for display; a save writes what is shown).
+function ensureRateConRouteSchema() {
+  try {
+    const cols = db.prepare('PRAGMA table_info(rate_confirmations)').all().map((c) => c.name);
+    if (!cols.length) return;
+    for (const col of ['pickupCity', 'pickupZip', 'deliveryCity', 'deliveryZip']) {
+      if (!cols.includes(col)) db.exec(`ALTER TABLE rate_confirmations ADD COLUMN ${col} TEXT`);
+    }
+  } catch { /* rate_confirmations table not ready yet */ }
+}
+ensureRateConRouteSchema();
+
 async function otrApiSend(method, path, jsonBody) {
   const doCall = (t) =>
     fetch(OTR_API.base + path, {
@@ -10101,10 +10142,61 @@ admin.post('/rate-confirmations/detect', upload.single('file'), async (req, res)
 admin.patch('/rate-confirmations/:id', (req, res) => {
   const row = db.prepare('SELECT * FROM rate_confirmations WHERE id = ?').get(req.params.id);
   if (!row) return err(res, 404, 'Rate confirmation not found');
-  const rateCents = req.body ? req.body.rateCents : undefined;
-  if (typeof rateCents !== 'number' || !Number.isFinite(rateCents) || rateCents < 0 || rateCents > 100000000)
-    return err(res, 400, 'Amount must be a number of cents between 0 and 100000000');
-  db.prepare('UPDATE rate_confirmations SET rateCents = ? WHERE id = ?').run(Math.round(rateCents), row.id);
+  const body = req.body || {};
+  // Two callers: the inline rate correction sends ONLY { rateCents }
+  // (unchanged behavior), and the Rate Cons Edit form (owner,
+  // 2026-12-12) sends any subset of the row's editable fields — the
+  // same fields the upload correction boxes cover. Only fields
+  // present in the body are touched; the linked LOAD is never
+  // modified here (the RC row and the load are separate surfaces).
+  const sets = [];
+  const vals = [];
+  const cleanText = (v, max) => (typeof v === 'string' ? v.trim().slice(0, max) : null);
+  if (body.rateCents !== undefined) {
+    const rateCents = body.rateCents;
+    if (typeof rateCents !== 'number' || !Number.isFinite(rateCents) || rateCents < 0 || rateCents > 100000000)
+      return err(res, 400, 'Amount must be a number of cents between 0 and 100000000');
+    sets.push('rateCents = ?');
+    vals.push(Math.round(rateCents));
+  }
+  if (body.broker !== undefined) {
+    const broker = cleanText(body.broker, 200);
+    if (broker === null) return err(res, 400, 'Broker must be text');
+    sets.push('broker = ?');
+    vals.push(broker || null);
+  }
+  if (body.reference !== undefined) {
+    const reference = cleanText(body.reference, 80);
+    if (!reference) return err(res, 400, 'Load number is required');
+    sets.push('reference = ?');
+    vals.push(lxlLoadRef(reference));
+  }
+  for (const [field, max] of [['pickupCity', 120], ['deliveryCity', 120], ['pickupZip', 12], ['deliveryZip', 12]]) {
+    if (body[field] !== undefined) {
+      const v = cleanText(body[field], max);
+      if (v === null) return err(res, 400, field + ' must be text');
+      sets.push(field + ' = ?');
+      vals.push(v || null);
+    }
+  }
+  for (const field of ['pickupState', 'deliveryState']) {
+    if (body[field] !== undefined) {
+      const v = cleanText(body[field], 2);
+      if (v === null || (v !== '' && !/^[A-Za-z]{2}$/.test(v))) return err(res, 400, field + ' must be a 2-letter state');
+      sets.push(field + ' = ?');
+      vals.push(v ? v.toUpperCase() : null);
+    }
+  }
+  for (const field of ['pickupDate', 'deliveryDate']) {
+    if (body[field] !== undefined) {
+      const v = body[field];
+      if (v !== null && v !== '' && !validDatePart(v)) return err(res, 400, field + ' must be a YYYY-MM-DD date');
+      sets.push(field + ' = ?');
+      vals.push(v ? String(v).slice(0, 10) : null);
+    }
+  }
+  if (!sets.length) return err(res, 400, 'Nothing to update');
+  db.prepare('UPDATE rate_confirmations SET ' + sets.join(', ') + ' WHERE id = ?').run(...vals, row.id);
   const updated = db
     .prepare('SELECT r.*, f.originalFilename, f.mimeType FROM rate_confirmations r LEFT JOIN files f ON f.id = r.fileId WHERE r.id = ?')
     .get(row.id);
@@ -12559,6 +12651,17 @@ app.use('/api/admin', admin);
 function canAccessFile(user, file) {
   if (user.role === 'admin') return true;
   if (file.driverId === user.id) return true;
+  // Documents belong to the load (owner, 2026-12-12): a driver the
+  // load is CURRENTLY assigned to can open its paperwork even when
+  // the file row carries a previous driver's id — or none, for
+  // dispatch uploads filed while the load sat unassigned. Without
+  // this, a reassigned load's documents listed but every file 403'd.
+  const docs = db.prepare('SELECT loadId FROM documents WHERE fileId = ?').all(file.id);
+  for (const doc of docs) {
+    if (doc.loadId == null) continue;
+    const load = db.prepare('SELECT driverId FROM loads WHERE id = ?').get(doc.loadId);
+    if (load && load.driverId === user.id) return true;
+  }
   if (file.ownerType === 'equipment') {
     const doc = db.prepare('SELECT * FROM equipment_documents WHERE fileId = ?').get(file.id);
     if (doc) {
