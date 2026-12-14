@@ -6315,17 +6315,31 @@ async function otrApiSend(method, path, jsonBody) {
   return r;
 }
 
-async function otrApiUpload(formData) {
+async function otrApiUpload(formDataOrFactory) {
+  // A factory is rebuilt for the 401 retry: a FormData body that was
+  // already sent once must never be re-sent as-is.
+  const build = () => (typeof formDataOrFactory === 'function' ? formDataOrFactory() : formDataOrFactory);
   const doCall = (t) =>
     fetch(OTR_API.base + '/documents/upload', {
       method: 'POST',
       headers: { Authorization: 'Bearer ' + t, 'Ocp-Apim-Subscription-Key': OTR_API.key, Accept: 'application/json' },
-      body: formData,
+      body: build(),
       signal: AbortSignal.timeout(60000),
     });
   let r = await doCall(await otrApiGetToken(false));
   if (r.status === 401) r = await doCall(await otrApiGetToken(true));
   return r;
+}
+
+// OTR answers an upload with JSON like {"message":"File uploaded
+// successfully"}. HTTP 200 alone is NOT proof the file landed — a
+// failure wording in the message means it did not, and the admin must
+// hear that, never a green tick (owner's multi-file bug, 2026-12-14).
+function otrUploadOk(r, data) {
+  if (!r.ok) return false;
+  const m = String((data && (data.Message || data.message)) || '');
+  if (m && /fail|error|refus|denied|invalid|not uploaded/i.test(m)) return false;
+  return true;
 }
 
 // OTR's broker-check answer shape differs by environment: the stage
@@ -6523,46 +6537,91 @@ async function otrFileAsPdf(fileRow) {
   throw new Error('That file is not a PDF or a photo — OTR only takes PDFs.');
 }
 
-// Attach one of the load's own files to an OTR invoice: kind 'rc'
-// (docType 3, rate confirmation) or 'document' with a documents-row
-// id (docType 1, proof of delivery). OTR's answer is returned as-is.
+// Several portal files as ONE PDF, pages in the order given. This is
+// the fix for the owner's lost-paperwork bug (2026-12-14): OTR keeps
+// exactly ONE file per invoice under InvoiceDocTypes 1 (POD/BOL) —
+// a second type-1 upload to the same invoice fails at OTR with a
+// bare HTTP 500 (reproduced on the stage system with the portal's own
+// upload order), so every delivery BOL after the first silently never
+// arrived. Merging all the ticked BOLs into a single PDF makes the
+// one type-1 upload carry every page.
+async function otrMergedPdf(fileRows) {
+  if (fileRows.length === 1) return otrFileAsPdf(fileRows[0]);
+  const out = await PDFDocument.create();
+  for (const fr of fileRows) {
+    const buf = await otrFileAsPdf(fr);
+    const src = await PDFDocument.load(buf, { ignoreEncryption: true });
+    const pages = await out.copyPages(src, src.getPageIndices());
+    for (const p of pages) out.addPage(p);
+  }
+  return Buffer.from(await out.save());
+}
+
+// Attach the load's own files to an OTR invoice: kind 'rc' (docType
+// 3, rate confirmation), 'document' with one documents-row id, or
+// 'documents' with the full ticked set of delivery-BOL document ids
+// (docType 1). The 'documents' set is merged into ONE PDF before the
+// upload — OTR keeps only one type-1 file per invoice, so sending
+// the BOLs one by one loses every BOL after the first (2026-12-14).
+// OTR's answer is returned as-is, and ok is only true when OTR's
+// answer actually says the upload worked.
 admin.post('/otr-api/invoices/:invoiceId/attach', async (req, res) => {
   if (!otrApiConfigured()) return res.status(503).json({ ok: false, error: 'OTR API is not configured on the server' });
   const b = req.body || {};
-  let fileRow = null;
+  let fileRows = [];
   let docType = 0;
   let label = '';
+  let fileName = '';
   if (b.kind === 'rc') {
     const load = db.prepare('SELECT * FROM loads WHERE id = ?').get(Number(b.loadId));
     if (!load) return err(res, 404, 'Load not found');
     const rc = factoringRateConFor(load);
     if (!rc || !rc.fileId) return err(res, 400, 'This load has no rate confirmation file.');
-    fileRow = getFileRow(rc.fileId);
+    const f = getFileRow(rc.fileId);
+    if (f) fileRows = [f];
     docType = 3;
     label = 'Rate confirmation';
-  } else if (b.kind === 'document') {
-    const doc = db.prepare('SELECT * FROM documents WHERE id = ?').get(Number(b.documentId));
-    if (!doc) return err(res, 404, 'Document not found');
-    fileRow = getFileRow(doc.fileId);
+    if (f) fileName = (f.originalFilename || label).replace(/\.pdf$/i, '') + '.pdf';
+  } else if (b.kind === 'document' || b.kind === 'documents') {
+    const ids = b.kind === 'documents' ? (Array.isArray(b.documentIds) ? b.documentIds : []) : [b.documentId];
+    const cleanIds = [...new Set(ids.map((x) => Number(x)).filter((x) => Number.isFinite(x) && x > 0))];
+    if (!cleanIds.length) return err(res, 400, 'No delivery BOL was ticked.');
+    const load = b.loadId ? db.prepare('SELECT * FROM loads WHERE id = ?').get(Number(b.loadId)) : null;
+    for (const id of cleanIds) {
+      const doc = db.prepare('SELECT * FROM documents WHERE id = ?').get(id);
+      if (!doc) return err(res, 404, 'Document not found');
+      if (load && doc.loadId !== load.id) return err(res, 400, 'One of the ticked files belongs to a different load.');
+      const f = getFileRow(doc.fileId);
+      if (!f) return err(res, 400, 'That file is missing from the portal.');
+      fileRows.push(f);
+    }
     docType = 1;
-    label = 'Delivery BOL';
+    label = fileRows.length > 1 ? 'Delivery BOLs (' + fileRows.length + ' files combined)' : 'Delivery BOL';
+    fileName =
+      fileRows.length > 1
+        ? ((load && load.reference) || 'load') + '-delivery-bols.pdf'
+        : (fileRows[0].originalFilename || 'Delivery BOL').replace(/\.pdf$/i, '') + '.pdf';
   } else {
-    return err(res, 400, 'Say which file to send: the rate confirmation or a delivery BOL.');
+    return err(res, 400, 'Say which file to send: the rate confirmation or the delivery BOLs.');
   }
-  if (!fileRow) return err(res, 400, 'That file is missing from the portal.');
+  if (!fileRows.length) return err(res, 400, 'That file is missing from the portal.');
   try {
-    const pdf = await otrFileAsPdf(fileRow);
-    const fd = new FormData();
-    fd.append('ItemPkey', String(req.params.invoiceId));
-    fd.append('InvoiceDocTypes', String(docType));
-    fd.append('DocumentType', 'invoice-file-upload');
-    fd.append('SendEmail', 'true');
-    fd.append('file', new Blob([pdf], { type: 'application/pdf' }), (fileRow.originalFilename || label).replace(/\.pdf$/i, '') + '.pdf');
-    const r = await otrApiUpload(fd);
+    const pdf = await otrMergedPdf(fileRows);
+    const buildFd = () => {
+      const fd = new FormData();
+      fd.append('ItemPkey', String(req.params.invoiceId));
+      fd.append('InvoiceDocTypes', String(docType));
+      fd.append('DocumentType', 'invoice-file-upload');
+      fd.append('SendEmail', 'true');
+      fd.append('file', new Blob([pdf], { type: 'application/pdf' }), fileName);
+      return fd;
+    };
+    const r = await otrApiUpload(buildFd);
     const data = await r.json().catch(() => null);
+    const ok = otrUploadOk(r, data);
     const message =
-      (data && (data.Message || data.message)) || (r.ok ? label + ' sent to OTR.' : 'OTR refused the upload (' + r.status + ').');
-    res.json({ ok: r.ok, status: r.status, label, message, stage: otrApiStage() });
+      (data && (data.Message || data.message)) || (ok ? label + ' sent to OTR.' : 'OTR refused the upload (' + r.status + ').');
+    res.json({ ok, status: r.status, label, files: fileRows.length, message, stage: otrApiStage() });
   } catch (e) {
     res.status(502).json({ ok: false, error: e.message || 'Upload to OTR failed' });
   }

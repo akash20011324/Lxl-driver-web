@@ -6422,14 +6422,21 @@ async function viewFactoring(main) {
           '<div style="font-size:20px;font-weight:800;color:#22c55e">✓ Invoice created at OTR</div>' +
           '<div class="small" style="margin-top:3px">' + esc(r.brokerName || '') + ' · Invoice ' + esc(r.invoiceNo) + ' · OTR invoice #' + esc(String(r.invoiceId)) + ' — now Pending at OTR' + (r.paymentMethod ? ' · pay by ' + esc(r.paymentMethod) + ' (saved on the load)' : '') + (r.stage ? ' (stage test system — no real money moves there)' : '') + '.</div></div>';
         // Automatic attach (owner, 2026-12-01): the ticked files —
-        // the rate confirmation and the delivery BOL, nothing else —
+        // the rate confirmation and the delivery BOLs, nothing else —
         // go to OTR on their own right after the invoice is created.
+        // The BOLs travel as ONE combined PDF (owner's lost-files
+        // bug, 2026-12-14): OTR keeps only one delivery-BOL file per
+        // invoice, so sending them one by one lost every BOL after
+        // the first — the server merges the ticked set into a single
+        // PDF that carries every page.
         const attach = [];
+        const bolIds = [];
         main.querySelectorAll('#fxInvDocs [data-fx-doc]').forEach(cb => {
           if (!cb.checked) return;
           if (cb.dataset.fxDoc === 'rc') attach.push({ kind: 'rc', label: 'Rate confirmation' });
-          else if (cb.dataset.fxDoc.indexOf('bol-') === 0) attach.push({ kind: 'document', documentId: Number(cb.dataset.fxDoc.slice(4)), label: 'Delivery BOL' });
+          else if (cb.dataset.fxDoc.indexOf('bol-') === 0) bolIds.push(Number(cb.dataset.fxDoc.slice(4)));
         });
+        if (bolIds.length) attach.push({ kind: 'documents', documentIds: bolIds, label: bolIds.length > 1 ? 'Delivery BOLs — ' + bolIds.length + ' files, combined into one PDF' : 'Delivery BOL' });
         if (attach.length) {
           html += '<div class="mt"><strong>Paperwork</strong>' +
             attach.map((a, i) => '<div class="small" style="margin-top:4px">' + a.label + ': <span data-fx-attach-result="' + i + '">attaching…</span></div>').join('') + '</div>';
@@ -6442,9 +6449,9 @@ async function viewFactoring(main) {
           const a = attach[i];
           const slot = result.querySelector('[data-fx-attach-result="' + i + '"]');
           try {
-            const ar = await api('/api/admin/otr-api/invoices/' + r.invoiceId + '/attach', { method: 'POST', body: JSON.stringify({ kind: a.kind, loadId: body.loadId, documentId: a.documentId }) });
+            const ar = await api('/api/admin/otr-api/invoices/' + r.invoiceId + '/attach', { method: 'POST', body: JSON.stringify({ kind: a.kind, loadId: body.loadId, documentId: a.documentId, documentIds: a.documentIds }) });
             if (ar.ok) {
-              slot.innerHTML = '<span style="color:#22c55e;font-weight:700">✓ Attached</span>';
+              slot.innerHTML = '<span style="color:#22c55e;font-weight:700">✓ Attached</span>' + (ar.files > 1 ? ' <span class="muted">— all ' + ar.files + ' files, OTR confirmed</span>' : '');
             } else {
               slot.innerHTML = '<span style="color:#f87171;font-weight:700">✕ OTR refused it</span> <span class="muted">' + esc(ar.message || '') + (ar.stage ? ' (stage test system)' : '') + '</span>';
             }
