@@ -2933,8 +2933,18 @@ ensureEldLocationSchema();
 function eldPlaceQuery(place) {
   let q = String(place || '').trim();
   q = q.replace(/^near\s+/i, '');
-  q = q.replace(/^\d+(\.\d+)?\s*(mi|miles)\s+[A-Z]{1,3}\s+of\s+/i, '');
+  q = q.replace(/^\d+(\.\d+)?\s*(mi|miles)\s+[A-Z]{1,3}\s+(of|from)\s+/i, '');
   return q;
+}
+// TRC writes "1.0mi SE from Ottumwa, IA" — geocode the town, then shift
+// by the stated distance/direction so the pin sits where the truck is.
+function eldOffset(place) {
+  const m = String(place || '').trim().match(/^(\d+(?:\.\d+)?)\s*(?:mi|miles)\s+([A-Z]{1,3})\s+(?:of|from)\s+/i);
+  if (!m) return null;
+  const dirs = { N:0, NNE:22.5, NE:45, ENE:67.5, E:90, ESE:112.5, SE:135, SSE:157.5, S:180, SSW:202.5, SW:225, WSW:247.5, W:270, WNW:292.5, NW:315, NNW:337.5 };
+  const deg = dirs[m[2].toUpperCase()];
+  if (deg === undefined) return null;
+  return { miles: Number(m[1]), deg };
 }
 async function geocodePlace(place) {
   const q = eldPlaceQuery(place);
@@ -2945,7 +2955,14 @@ async function geocodePlace(place) {
     const j = await r.json();
     if (Array.isArray(j) && j.length) {
       const lat = Number(j[0].lat), lng = Number(j[0].lon);
-      if (Number.isFinite(lat) && Number.isFinite(lng)) return { lat, lng };
+      if (Number.isFinite(lat) && Number.isFinite(lng)) {
+        const off = eldOffset(place);
+        if (off && off.miles > 0) {
+          const rad = off.deg * Math.PI / 180;
+          return { lat: lat + (off.miles * Math.cos(rad)) / 69, lng: lng + (off.miles * Math.sin(rad)) / (69 * Math.cos(lat * Math.PI / 180)) };
+        }
+        return { lat, lng };
+      }
     }
   } catch { /* geocode is best-effort */ }
   return null;
