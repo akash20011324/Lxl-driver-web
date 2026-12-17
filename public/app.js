@@ -2804,7 +2804,13 @@ function unitCard(u, type, pair) {
         '<details class="odo-override"><summary>Manual odometer override</summary>' +
         '<div class="row"><label class="small" for="odo-' + u.id + '">Odometer (mi)</label>' +
         '<input type="number" min="0" step="1" id="odo-' + u.id + '" data-odo-input data-odo-orig="' + (u.odometerMi ?? '') + '" value="' + (u.odometerMi ?? '') + '" placeholder="No reading yet">' +
-        '<button class="btn btn-ghost btn-sm" data-odo-btn>Save odometer</button></div></details>'
+        '<button class="btn btn-ghost btn-sm" data-odo-btn>Save odometer</button></div>' +
+        '<div class="row"><label class="small" for="eldplace-' + u.id + '">ELD location (TRC)</label>' +
+        '<input type="text" id="eldplace-' + u.id + '" data-eld-place value="' + esc(u.eldPlace || '') + '" placeholder="e.g. Center Township, IA">' +
+        '<input type="text" id="eldlat-' + u.id + '" data-eld-lat value="' + (u.eldLat ?? '') + '" placeholder="Lat (optional)">' +
+        '<input type="text" id="eldlng-' + u.id + '" data-eld-lng value="' + (u.eldLng ?? '') + '" placeholder="Lng (optional)">' +
+        '<input type="text" id="eldat-' + u.id + '" data-eld-at value="' + esc(u.eldLocationAt || '') + '" placeholder="Event time ISO (optional)">' +
+        '<button class="btn btn-ghost btn-sm" data-eld-btn>Save ELD location</button></div></details>'
       : '') +
     '</div></div>';
 }
@@ -2867,6 +2873,24 @@ function bindUnitCards(main, type) {
         try {
           await api('/api/admin/trucks/' + id + '/odometer', { method: 'POST', body: JSON.stringify({ odometerMi: miles }) });
           toast('Odometer updated.', 'ok');
+          renderAdminView('equipment');
+        } catch (err) { showError(err); }
+      });
+      const eldBtn = card.querySelector('[data-eld-btn]');
+      if (eldBtn) eldBtn.addEventListener('click', async () => {
+        const place = card.querySelector('[data-eld-place]').value.trim();
+        const latRaw = card.querySelector('[data-eld-lat]').value.trim();
+        const lngRaw = card.querySelector('[data-eld-lng]').value.trim();
+        const atRaw = card.querySelector('[data-eld-at]').value.trim();
+        if (!place && !latRaw && !lngRaw) { showError(new Error('Enter the ELD location place or coordinates.')); return; }
+        const body = {};
+        if (place) body.place = place;
+        if (latRaw) body.lat = Number(latRaw);
+        if (lngRaw) body.lng = Number(lngRaw);
+        if (atRaw) body.recordedAt = atRaw;
+        try {
+          await api('/api/admin/trucks/' + id + '/eld-location', { method: 'POST', body: JSON.stringify(body) });
+          toast('ELD location updated.', 'ok');
           renderAdminView('equipment');
         } catch (err) { showError(err); }
       });
@@ -5021,6 +5045,18 @@ async function viewLocations(main) {
     return stale ? base + ' (last known)' : base;
   };
   const isLive = (l) => !!(l && l.updatedAt && (Date.now() - Date.parse(l.updatedAt) < LIVE_MS));
+  // Phone GPS is the main location; the truck's TRC ELD position sits
+  // behind it and pops up only when the phone fix is lost/stale
+  // (owner, 2026-12-17). ELD rows are labelled so they are never
+  // mistaken for live phone GPS.
+  const effectiveLoc = (l) => {
+    const eld = l.eld && l.eld.lat != null && l.eld.lng != null ? l.eld : null;
+    if (!eld) return { ...l, source: 'phone' };
+    if (isLive(l)) return { ...l, source: 'phone' };
+    if (Date.parse(eld.updatedAt) > Date.parse(l.updatedAt || 0))
+      return { ...l, lat: eld.lat, lng: eld.lng, speedMph: eld.speedMph, heading: null, updatedAt: eld.updatedAt, eldPlace: eld.place || null, source: 'eld' };
+    return { ...l, source: 'phone' };
+  };
   const fmtMiles = (v) => Number(v).toLocaleString('en-US');
   // Clicking a driver card selects that driver: the card lights up gold,
   // his pin grows a gold ring, the map centers on him (traffic stays on)
@@ -5052,10 +5088,13 @@ async function viewLocations(main) {
   const openDriverPopup = (l, marker) => {
     if (state.locInfo) state.locInfo.close();
     state.locInfo = new google.maps.InfoWindow({
-      content: '<div style="color:#111827;font-size:14px;line-height:1.55;min-width:200px"><strong>' + esc(l.driverName || ('Driver ' + l.driverId)) + '</strong><br>Near: <span id="loc-iw-city-' + l.driverId + '">Locating…</span><br>Speed: ' + speedText(l) + '<br>Heading: ' + compass(l.heading) + '<br>Last update: ' + esc(fmtDate(l.updatedAt)) + '</div>',
+      content: '<div style="color:#111827;font-size:14px;line-height:1.55;min-width:200px"><strong>' + esc(l.driverName || ('Driver ' + l.driverId)) + '</strong>' + (l.source === 'eld' ? ' <span style="background:#b45309;color:#fff;border-radius:4px;padding:1px 6px;font-size:11px">ELD location</span>' : '') + '<br>Near: <span id="loc-iw-city-' + l.driverId + '">Locating…</span><br>Speed: ' + speedText(l) + '<br>Heading: ' + compass(l.heading) + '<br>Last update: ' + esc(fmtDate(l.updatedAt)) + (l.source === 'eld' ? '<br>Phone GPS offline — showing TRC ELD' : '') + '</div>',
     });
     state.locInfo.open(state.locMap, marker);
-    getCityState(l.lat, l.lng).then(place => {
+    if (l.source === 'eld' && l.eldPlace) {
+      const cel = document.getElementById('loc-iw-city-' + l.driverId);
+      if (cel) cel.textContent = l.eldPlace;
+    } else getCityState(l.lat, l.lng).then(place => {
       const cel = document.getElementById('loc-iw-city-' + l.driverId);
       if (cel) cel.textContent = place || '—';
     });
@@ -5097,13 +5136,14 @@ async function viewLocations(main) {
     const caption = 'Live from TRC eLOGS — the truck\'s ELD odometer' + (l.odometerUpdatedAt ? ' · ' + esc(fmtDate(l.odometerUpdatedAt)) : '');
     return '<article class="loc-card' + (selectedDriverId !== null && l.driverId === selectedDriverId ? ' selected' : '') + '" data-driver-id="' + l.driverId + '" data-search="' + esc(search) + '">' +
       '<div class="loc-card-head"><div class="loc-card-id"><h3>' + esc(l.driverName || ('Driver ' + l.driverId)) + '</h3><div class="loc-units">' + esc(units) + '</div></div>' +
-      '<span class="status-pill' + (live ? '' : ' off') + '"><span class="dot"></span>' + (live ? 'Driving' : 'Offline') + '</span></div>' +
+      '<span class="status-pill' + (live ? '' : ' off') + '"><span class="dot"></span>' + (l.source === 'eld' ? 'ELD location' : (live ? 'Driving' : 'Offline')) + '</span></div>' +
       '<div class="loc-speed"><span class="loc-speed-num"' + (live ? '' : ' style="opacity:.35"') + '>' + (typeof l.speedMph === 'number' ? Math.round(l.speedMph) : '—') + '</span><span class="loc-speed-unit"' + (live ? '' : ' style="opacity:.35"') + '>mph</span><span class="loc-speed-label">' + (live ? 'SPEED' : 'LAST SPEED') + '</span></div>' +
       '<div class="loc-meta">' +
-        '<div><span class="k">Near</span><span class="city-slot" data-city-lat="' + esc(l.lat) + '" data-city-lng="' + esc(l.lng) + '">Locating…</span></div>' +
+        '<div><span class="k">Near</span>' + (l.source === 'eld' && l.eldPlace ? esc(l.eldPlace) : '<span class="city-slot" data-city-lat="' + esc(l.lat) + '" data-city-lng="' + esc(l.lng) + '">Locating…</span>') + '</div>' +
         '<div><span class="k">Coordinates</span>' + esc(Number(l.lat).toFixed(5)) + ', ' + esc(Number(l.lng).toFixed(5)) + '</div>' +
         '<div><span class="k">Heading</span>' + compass(l.heading) + '</div>' +
         '<div><span class="k">Last update</span>' + esc(fmtDate(l.updatedAt)) + '</div>' +
+        '<div><span class="k">Source</span>' + (l.source === 'eld' ? 'TRC ELD — phone GPS offline' : 'Phone GPS') + '</div>' +
       '</div>' +
       '<div class="loc-mileage"><div class="loc-mileage-k">TRUCK MILEAGE · LIVE</div>' + odo +
       '<div class="loc-mileage-cap">' + caption + '</div></div>' +
@@ -5146,7 +5186,7 @@ async function viewLocations(main) {
     if (state.adminView !== 'locations') return;
     try {
       const locs = await api('/api/admin/locations');
-      const list = Array.isArray(locs) ? locs : [];
+      const list = (Array.isArray(locs) ? locs : []).map(effectiveLoc);
       lastLocs = list;
       const mapEl = document.getElementById('map');
       if (mapEl && !state.locMap) {

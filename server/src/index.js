@@ -115,6 +115,11 @@ function serializeTruck(t) {
     odometerMi: t.odometerMi ?? null,
     odometerUpdatedAt: t.odometerUpdatedAt ?? null,
     engineHours: t.engineHours ?? null,
+    eldLat: t.eldLat ?? null,
+    eldLng: t.eldLng ?? null,
+    eldPlace: t.eldPlace ?? null,
+    eldSpeedMph: t.eldSpeedMph ?? null,
+    eldLocationAt: t.eldLocationAt ?? null,
   };
 }
 
@@ -2904,6 +2909,82 @@ admin.post('/trucks/:id/odometer', (req, res) => {
   res.json(serializeTruck(db.prepare('SELECT * FROM trucks WHERE id = ?').get(truck.id)));
 });
 
+// TRC ELD location fallback (owner, 2026-12-17): phone GPS keeps
+// freezing when the driver app is killed in the background, so the
+// Tracking page falls back to the truck's ELD position from TRC
+// eLOGS. The 10-min TRC pull writes the latest ELD event's location
+// here (same Trucks-page write path as the odometer). TRC events
+// carry a location description ("near Center Township, IA", or
+// "5 mi ENE of Beech Grove, IN") and sometimes coordinates; when
+// only the description is sent the server geocodes it so the map
+// still gets a pin (town-level accuracy, labelled as ELD on the page).
+function ensureEldLocationSchema() {
+  try {
+    const cols = db.prepare('PRAGMA table_info(trucks)').all();
+    if (!cols.length) return;
+    const add = (name, type) => { if (!cols.some((c) => c.name === name)) db.exec('ALTER TABLE trucks ADD COLUMN ' + name + ' ' + type); };
+    add('eldLat', 'REAL'); add('eldLng', 'REAL'); add('eldPlace', 'TEXT');
+    add('eldSpeedMph', 'REAL'); add('eldLocationAt', 'TEXT');
+  } catch (e) { console.error('ELD location schema failed', e); }
+}
+ensureEldLocationSchema();
+
+// "5 mi ENE of Beech Grove, IN" / "near Rittman OH" -> "Beech Grove, IN"
+function eldPlaceQuery(place) {
+  let q = String(place || '').trim();
+  q = q.replace(/^near\s+/i, '');
+  q = q.replace(/^\d+(\.\d+)?\s*(mi|miles)\s+[A-Z]{1,3}\s+of\s+/i, '');
+  return q;
+}
+async function geocodePlace(place) {
+  const q = eldPlaceQuery(place);
+  if (!q) return null;
+  try {
+    const r = await fetch('https://nominatim.openstreetmap.org/search?format=json&limit=1&countrycodes=us&q=' + encodeURIComponent(q), { headers: { 'User-Agent': 'LXL-Driver/1.0 (lubanaxpress.com)' } });
+    if (!r.ok) return null;
+    const j = await r.json();
+    if (Array.isArray(j) && j.length) {
+      const lat = Number(j[0].lat), lng = Number(j[0].lon);
+      if (Number.isFinite(lat) && Number.isFinite(lng)) return { lat, lng };
+    }
+  } catch { /* geocode is best-effort */ }
+  return null;
+}
+
+admin.post('/trucks/:id/eld-location', async (req, res) => {
+  const truck = db.prepare('SELECT * FROM trucks WHERE id = ?').get(req.params.id);
+  if (!truck) return err(res, 404, 'Truck not found');
+  const { lat, lng, place, speedMph, recordedAt } = req.body || {};
+  let la = lat === undefined || lat === null || lat === '' ? null : Number(lat);
+  let ln = lng === undefined || lng === null || lng === '' ? null : Number(lng);
+  if ((la === null) !== (ln === null)) return err(res, 400, 'lat and lng must be sent together');
+  if (la !== null && (!Number.isFinite(la) || !Number.isFinite(ln) || Math.abs(la) > 90 || Math.abs(ln) > 180))
+    return err(res, 400, 'lat/lng out of range');
+  const placeText = place ? String(place).trim().slice(0, 160) : null;
+  if (la === null && !placeText) return err(res, 400, 'Send lat/lng or a place description');
+  let speed = null;
+  if (speedMph !== undefined && speedMph !== null && speedMph !== '') {
+    speed = Number(speedMph);
+    if (!Number.isFinite(speed) || speed < 0) return err(res, 400, 'speedMph must be a non-negative number');
+  }
+  let at = now();
+  if (recordedAt) {
+    const d = new Date(recordedAt);
+    if (isNaN(d)) return err(res, 400, 'recordedAt must be a valid date');
+    at = d.toISOString();
+  }
+  // Never let an older ELD event overwrite a fresher stored position.
+  if (truck.eldLocationAt && Date.parse(at) < Date.parse(truck.eldLocationAt))
+    return res.json({ ...serializeTruck(truck), skipped: 'older-than-stored' });
+  if (la === null && placeText) {
+    const g = await geocodePlace(placeText);
+    if (g) { la = g.lat; ln = g.lng; }
+  }
+  db.prepare('UPDATE trucks SET eldLat = ?, eldLng = ?, eldPlace = ?, eldSpeedMph = ?, eldLocationAt = ? WHERE id = ?')
+    .run(la, ln, placeText, speed, at, truck.id);
+  res.json(serializeTruck(db.prepare('SELECT * FROM trucks WHERE id = ?').get(truck.id)));
+});
+
 // --- Maintenance + Cash Flow (owner's sections, 2026-11-16) ----------------
 // Maintenance runs off the TRC-fed odometer: each truck carries service
 // items with an interval in miles; the portal shows miles left, and the
@@ -4555,6 +4636,11 @@ admin.get('/locations', (_req, res) => {
         odometerMi: truck ? (truck.odometerMi ?? null) : null,
         odometerUpdatedAt: truck ? (truck.odometerUpdatedAt ?? null) : null,
         engineHours: truck ? (truck.engineHours ?? null) : null,
+        eld: truck && truck.eldLocationAt ? {
+          lat: truck.eldLat ?? null, lng: truck.eldLng ?? null,
+          place: truck.eldPlace ?? null, speedMph: truck.eldSpeedMph ?? null,
+          updatedAt: truck.eldLocationAt,
+        } : null,
       };
     }),
   );
@@ -4793,14 +4879,24 @@ async function brokerTrackPayload(token) {
   const truck = db.prepare('SELECT unitNumber FROM trucks WHERE driverId = ?').get(a.driverId);
   const trailer = db.prepare('SELECT unitNumber FROM trailers WHERE driverId = ?').get(a.driverId);
   const loc = db.prepare('SELECT * FROM locations WHERE driverId = ? ORDER BY updatedAt DESC').get(a.driverId);
+  const eldTruck = db.prepare('SELECT * FROM trucks WHERE driverId = ?').get(a.driverId);
   let loadRow = a.loadId ? db.prepare('SELECT * FROM loads WHERE id = ?').get(a.loadId) : null;
   if (!loadRow) {
     loadRow = currentLoadForDriver(a.driverId);
   }
   const s = loadRow ? serializeLoad(loadRow) : null;
-  const location = loc ? { lat: loc.lat, lng: loc.lng, speedMph: loc.speedMph, heading: loc.heading, updatedAt: loc.updatedAt } : null;
-  if (location) {
-    try { location.place = await reversePlace(loc.lat, loc.lng); } catch { location.place = null; }
+  // Phone GPS first; when it is stale (>15 min, app killed in the
+  // background) and the truck's TRC ELD position is fresher, brokers
+  // see the ELD position instead of a frozen pin (owner, 2026-12-17).
+  const LIVE_MS = 15 * 60 * 1000;
+  const phoneLive = !!(loc && loc.updatedAt && Date.now() - Date.parse(loc.updatedAt) < LIVE_MS);
+  const eld = eldTruck && eldTruck.eldLocationAt && eldTruck.eldLat != null && eldTruck.eldLng != null
+    ? { lat: eldTruck.eldLat, lng: eldTruck.eldLng, speedMph: eldTruck.eldSpeedMph ?? null, heading: null, updatedAt: eldTruck.eldLocationAt, place: eldTruck.eldPlace ?? null, source: 'eld' }
+    : null;
+  let location = loc ? { lat: loc.lat, lng: loc.lng, speedMph: loc.speedMph, heading: loc.heading, updatedAt: loc.updatedAt, source: 'phone' } : null;
+  if (eld && (!location || (!phoneLive && Date.parse(eld.updatedAt) > Date.parse(location.updatedAt)))) location = eld;
+  if (location && !location.place) {
+    try { location.place = await reversePlace(location.lat, location.lng); } catch { location.place = null; }
   }
   return {
     brokerName: a.brokerName,
