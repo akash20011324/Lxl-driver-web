@@ -1941,7 +1941,8 @@ function placeFromComponents(comps) {
   const find = (type) => { const c = comps.find(c => (c.types || []).includes(type)); return c ? c.short_name : null; };
   const city = find('locality') || find('sublocality') || find('postal_town') || find('administrative_area_level_2');
   const state = find('administrative_area_level_1');
-  return (city && state) ? (city + ', ' + state) : (city || state || null);
+  const zip = find('postal_code');
+  return (city && state) ? (city + ', ' + state + (zip ? ' ' + zip : '')) : (city || state || null);
 }
 const geoCache = new Map();
 async function getCityState(lat, lng) {
@@ -1990,6 +1991,16 @@ async function getCityState(lat, lng) {
    coordinates in data-city-lat / data-city-lng). Call after any render
    that adds slots — fleet list, driver widgets, Locations table. */
 function fillCitySlots() {
+  document.querySelectorAll('.zip-slot:not([data-city-done])').forEach(el => {
+    el.setAttribute('data-city-done', '1');
+    const lat = el.getAttribute('data-city-lat'), lng = el.getAttribute('data-city-lng');
+    if (lat === null || lng === null) return;
+    getCityState(lat, lng).then(place => {
+      if (!document.contains(el)) return;
+      const m = place && place.match(/(\d{5})(?:-\d{4})?\s*$/);
+      el.textContent = m ? m[1] : '';
+    });
+  });
   document.querySelectorAll('.city-slot:not([data-city-done])').forEach(el => {
     el.setAttribute('data-city-done', '1');
     const lat = el.getAttribute('data-city-lat'), lng = el.getAttribute('data-city-lng');
@@ -5141,7 +5152,7 @@ async function viewLocations(main) {
       '<span class="status-pill' + (live ? '' : ' off') + '"><span class="dot"></span>' + (l.source === 'eld' ? 'ELD location' : (live ? 'Driving' : 'Offline')) + '</span></div>' +
       '<div class="loc-speed"><span class="loc-speed-num"' + (live ? '' : ' style="opacity:.35"') + '>' + (typeof l.speedMph === 'number' ? Math.round(l.speedMph) : '—') + '</span><span class="loc-speed-unit"' + (live ? '' : ' style="opacity:.35"') + '>mph</span><span class="loc-speed-label">' + (live ? 'SPEED' : 'LAST SPEED') + '</span></div>' +
       '<div class="loc-meta">' +
-        '<div><span class="k">Near</span>' + (l.source === 'eld' && l.eldPlace ? esc(l.eldPlace) : '<span class="city-slot" data-city-lat="' + esc(l.lat) + '" data-city-lng="' + esc(l.lng) + '">Locating…</span>') + '</div>' +
+        '<div><span class="k">Near</span>' + (l.source === 'eld' && l.eldPlace ? esc(l.eldPlace) + ' <span class="zip-slot" data-city-lat="' + esc(l.lat) + '" data-city-lng="' + esc(l.lng) + '"></span>' : '<span class="city-slot" data-city-lat="' + esc(l.lat) + '" data-city-lng="' + esc(l.lng) + '">Locating…</span>') + '</div>' +
         '<div><span class="k">Coordinates</span>' + esc(Number(l.lat).toFixed(5)) + ', ' + esc(Number(l.lng).toFixed(5)) + '</div>' +
         '<div><span class="k">Heading</span>' + compass(l.heading) + '</div>' +
         '<div><span class="k">Last update</span>' + esc(fmtDate(l.updatedAt)) + '</div>' +

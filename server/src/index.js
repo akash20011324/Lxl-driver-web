@@ -4888,20 +4888,21 @@ async function reversePlace(lat, lng) {
         const find = (t) => { const c = comps.find((x) => (x.types || []).includes(t)); return c ? c.short_name : null; };
         const city = find('locality') || find('sublocality') || find('postal_town') || find('administrative_area_level_2');
         const state = find('administrative_area_level_1');
-        place = city && state ? city + ', ' + state : city || state || null;
+        const zip = find('postal_code');
+        place = city && state ? city + ', ' + state + (zip ? ' ' + zip : '') : city || state || null;
       }
     } catch { /* fall through to Nominatim */ }
   }
   if (!place) {
     try {
-      const r = await fetch('https://nominatim.openstreetmap.org/reverse?format=json&lat=' + lat + '&lon=' + lng + '&zoom=10&addressdetails=1', { headers: { 'User-Agent': 'LXL-Driver/1.0 (lubanaxpress.com)' } });
+      const r = await fetch('https://nominatim.openstreetmap.org/reverse?format=json&lat=' + lat + '&lon=' + lng + '&zoom=14&addressdetails=1', { headers: { 'User-Agent': 'LXL-Driver/1.0 (lubanaxpress.com)' } });
       if (r.ok) {
         const j = await r.json();
         const a = j.address || {};
         const city = a.city || a.town || a.village || a.municipality || a.county || null;
         const iso = a['ISO3166-2-lvl4'] || '';
         const state = (iso.indexOf('US-') === 0 ? iso.slice(3) : null) || a.state_code || a.state || null;
-        place = city && state ? city + ', ' + state : city || state || null;
+        place = city && state ? city + ', ' + state + (a.postcode ? ' ' + a.postcode : '') : city || state || null;
       }
     } catch { /* place stays null */ }
   }
@@ -4996,7 +4997,8 @@ admin.get('/geocode', async (req, res) => {
         const find = (type) => { const c = comps.find(c => (c.types || []).includes(type)); return c ? c.short_name : null; };
         const city = find('locality') || find('sublocality') || find('postal_town') || find('administrative_area_level_2');
         const state = find('administrative_area_level_1');
-        const place = (city && state) ? (city + ', ' + state) : (city || state || null);
+        const zip = find('postal_code');
+        const place = (city && state) ? (city + ', ' + state + (zip ? ' ' + zip : '')) : (city || state || null);
         if (place) { console.log('geocode google OK', lat, lng, '->', place); return res.json({ place, status: 'OK', source: 'google' }); }
       }
       console.log('geocode google failed', lat, lng, j.status, j.error_message || '');
@@ -5005,14 +5007,14 @@ admin.get('/geocode', async (req, res) => {
     console.log('geocode google skipped: NO_KEY');
   }
   try {
-    const r = await fetch('https://nominatim.openstreetmap.org/reverse?format=json&lat=' + lat + '&lon=' + lng + '&zoom=10&addressdetails=1', { headers: { 'User-Agent': 'LXL-Driver/1.0 (lubanaxpress.com)' } });
+    const r = await fetch('https://nominatim.openstreetmap.org/reverse?format=json&lat=' + lat + '&lon=' + lng + '&zoom=14&addressdetails=1', { headers: { 'User-Agent': 'LXL-Driver/1.0 (lubanaxpress.com)' } });
     if (r.ok) {
       const j = await r.json();
       const a = j.address || {};
       const city = a.city || a.town || a.village || a.municipality || a.county || null;
       const iso = a['ISO3166-2-lvl4'] || '';
       const state = (iso.indexOf('US-') === 0 ? iso.slice(3) : null) || a.state_code || a.state || null;
-      const place = (city && state) ? (city + ', ' + state) : (city || state || null);
+      const place = (city && state) ? (city + ', ' + state + (a.postcode ? ' ' + a.postcode : '')) : (city || state || null);
       if (place) { console.log('geocode nominatim OK', lat, lng, '->', place); return res.json({ place, status: 'OK', source: 'nominatim' }); }
       console.log('geocode nominatim no place', lat, lng, JSON.stringify(a));
     } else {
