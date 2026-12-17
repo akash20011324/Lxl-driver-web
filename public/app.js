@@ -1963,7 +1963,7 @@ async function getCityState(lat, lng) {
         const { Geocoder } = await google.maps.importLibrary('geocoding');
         const geocoder = new Geocoder();
         const out = await new Promise((resolve) => geocoder.geocode({ location: { lat: Number(lat), lng: Number(lng) } }, (results, status) => resolve({ results, status })));
-        const place = placeFromComponents(out.status === 'OK' && out.results && out.results[0] ? out.results[0].address_components : null);
+        const place = placeFromComponents(out.status === 'OK' && out.results ? out.results.flatMap(r => r.address_components || []) : null);
         if (place) return place;
         console.warn('city/state: JS Geocoder returned', out.status);
       } else {
@@ -1978,7 +1978,7 @@ async function getCityState(lat, lng) {
       if (!googleMapsKey) return null;
       const r = await fetch('https://maps.googleapis.com/maps/api/geocode/json?latlng=' + Number(lat) + ',' + Number(lng) + '&key=' + encodeURIComponent(googleMapsKey));
       const j = await r.json();
-      const place = placeFromComponents(j.status === 'OK' && j.results && j.results[0] ? j.results[0].address_components : null);
+      const place = placeFromComponents(j.status === 'OK' && j.results ? j.results.flatMap(r => r.address_components || []) : null);
       if (place) return place;
       console.warn('city/state: REST geocode returned', j.status, j.error_message || '');
     } catch (e) { console.warn('city/state: REST geocode failed', e && e.message); }

@@ -4884,7 +4884,7 @@ async function reversePlace(lat, lng) {
       const r = await fetch('https://maps.googleapis.com/maps/api/geocode/json?latlng=' + lat + ',' + lng + '&key=' + encodeURIComponent(key), { headers: { Referer: 'https://app.lubanaxpress.com/' } });
       const j = await r.json();
       if (j.status === 'OK' && j.results && j.results.length) {
-        const comps = j.results[0].address_components || [];
+        const comps = j.results.flatMap((r) => r.address_components || []);
         const find = (t) => { const c = comps.find((x) => (x.types || []).includes(t)); return c ? c.short_name : null; };
         const city = find('locality') || find('sublocality') || find('postal_town') || find('administrative_area_level_2');
         const state = find('administrative_area_level_1');
@@ -4993,7 +4993,7 @@ admin.get('/geocode', async (req, res) => {
       const r = await fetch('https://maps.googleapis.com/maps/api/geocode/json?latlng=' + lat + ',' + lng + '&key=' + encodeURIComponent(key), { headers: { Referer: 'https://app.lubanaxpress.com/' } });
       const j = await r.json();
       if (j.status === 'OK' && j.results && j.results.length) {
-        const comps = j.results[0].address_components || [];
+        const comps = j.results.flatMap((r) => r.address_components || []);
         const find = (type) => { const c = comps.find(c => (c.types || []).includes(type)); return c ? c.short_name : null; };
         const city = find('locality') || find('sublocality') || find('postal_town') || find('administrative_area_level_2');
         const state = find('administrative_area_level_1');
