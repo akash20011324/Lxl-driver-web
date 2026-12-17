@@ -4987,8 +4987,11 @@ admin.get('/maps-config', (_req, res) => {
 // web service doesn't answer browser fetches). Google is tried first; if
 // it denies the call (API not enabled / key restriction), Nominatim —
 // already used by this server for delivery addresses — is the fallback.
+const geocodeCache = new Map();
 admin.get('/geocode', async (req, res) => {
   const lat = Number(req.query.lat), lng = Number(req.query.lng);
+  const ck = lat.toFixed(2) + ',' + lng.toFixed(2);
+  if (geocodeCache.has(ck)) return res.json({ place: geocodeCache.get(ck), status: 'OK', source: 'cache' });
   if (!Number.isFinite(lat) || !Number.isFinite(lng)) return err(res, 400, 'lat and lng are required');
   const key = process.env.GOOGLE_MAPS_API_KEY;
   if (key) {
@@ -5002,7 +5005,7 @@ admin.get('/geocode', async (req, res) => {
         const state = find('administrative_area_level_1');
         const zip = find('postal_code');
         const place = (city && state) ? (city + ', ' + state + (zip ? ' ' + zip : '')) : (city || state || null);
-        if (place && /\d{5}\s*$/.test(place)) { console.log('geocode google OK', lat, lng, '->', place); return res.json({ place, status: 'OK', source: 'google' }); }
+        if (place && /\d{5}\s*$/.test(place)) { geocodeCache.set(ck, place); console.log('geocode google OK', lat, lng, '->', place); return res.json({ place, status: 'OK', source: 'google' }); }
         if (place) req._googlePlace = place;
       }
       console.log('geocode google failed', lat, lng, j.status, j.error_message || '');
@@ -5020,7 +5023,7 @@ admin.get('/geocode', async (req, res) => {
       const state = (iso.indexOf('US-') === 0 ? iso.slice(3) : null) || a.state_code || a.state || null;
       const place = (city && state) ? (city + ', ' + state + (a.postcode ? ' ' + a.postcode : '')) : (city || state || null);
       const merged = place && /\d{5}\s*$/.test(place) ? place : (req._googlePlace && a.postcode ? req._googlePlace + ' ' + a.postcode : (place || req._googlePlace || null));
-      if (merged) { console.log('geocode nominatim OK', lat, lng, '->', merged); return res.json({ place: merged, status: 'OK', source: 'nominatim' }); }
+      if (merged) { if (/\d{5}\s*$/.test(merged)) geocodeCache.set(ck, merged); console.log('geocode nominatim OK', lat, lng, '->', merged); return res.json({ place: merged, status: 'OK', source: 'nominatim' }); }
       console.log('geocode nominatim no place', lat, lng, JSON.stringify(a));
     } else {
       console.log('geocode nominatim HTTP', r.status);

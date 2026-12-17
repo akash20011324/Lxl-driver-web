@@ -1985,6 +1985,9 @@ async function getCityState(lat, lng) {
     return null;
   })();
   geoCache.set(key, pr);
+  // Don't pin a ZIP-less result in cache — retry next refresh so the
+  // label upgrades to City, ST ZIP as soon as a source returns it.
+  pr.then(place => { if (!place || !/\d{5}\s*$/.test(place)) geoCache.delete(key); });
   return pr;
 }
 /* Fills every .city-slot that hasn't been filled yet (each carries its
