@@ -4893,7 +4893,7 @@ async function reversePlace(lat, lng) {
       }
     } catch { /* fall through to Nominatim */ }
   }
-  if (!place) {
+  if (!place || !/\d{5}\s*$/.test(place)) {
     try {
       const r = await fetch('https://nominatim.openstreetmap.org/reverse?format=json&lat=' + lat + '&lon=' + lng + '&zoom=14&addressdetails=1', { headers: { 'User-Agent': 'LXL-Driver/1.0 (lubanaxpress.com)' } });
       if (r.ok) {
@@ -4902,9 +4902,12 @@ async function reversePlace(lat, lng) {
         const city = a.city || a.town || a.village || a.municipality || a.county || null;
         const iso = a['ISO3166-2-lvl4'] || '';
         const state = (iso.indexOf('US-') === 0 ? iso.slice(3) : null) || a.state_code || a.state || null;
-        place = city && state ? city + ', ' + state + (a.postcode ? ' ' + a.postcode : '') : city || state || null;
+        const nom = city && state ? city + ', ' + state + (a.postcode ? ' ' + a.postcode : '') : city || state || null;
+        if (nom && /\d{5}\s*$/.test(nom)) place = nom;
+        else if (!place) place = nom;
+        else if (a.postcode) place = place + ' ' + a.postcode;
       }
-    } catch { /* place stays null */ }
+    } catch { /* keep Google place */ }
   }
   if (place) placeCache.set(ck, place);
   return place;
@@ -4999,7 +5002,8 @@ admin.get('/geocode', async (req, res) => {
         const state = find('administrative_area_level_1');
         const zip = find('postal_code');
         const place = (city && state) ? (city + ', ' + state + (zip ? ' ' + zip : '')) : (city || state || null);
-        if (place) { console.log('geocode google OK', lat, lng, '->', place); return res.json({ place, status: 'OK', source: 'google' }); }
+        if (place && /\d{5}\s*$/.test(place)) { console.log('geocode google OK', lat, lng, '->', place); return res.json({ place, status: 'OK', source: 'google' }); }
+        if (place) req._googlePlace = place;
       }
       console.log('geocode google failed', lat, lng, j.status, j.error_message || '');
     } catch (e) { console.log('geocode google error', lat, lng, String((e && e.message) || e)); }
@@ -5015,7 +5019,8 @@ admin.get('/geocode', async (req, res) => {
       const iso = a['ISO3166-2-lvl4'] || '';
       const state = (iso.indexOf('US-') === 0 ? iso.slice(3) : null) || a.state_code || a.state || null;
       const place = (city && state) ? (city + ', ' + state + (a.postcode ? ' ' + a.postcode : '')) : (city || state || null);
-      if (place) { console.log('geocode nominatim OK', lat, lng, '->', place); return res.json({ place, status: 'OK', source: 'nominatim' }); }
+      const merged = place && /\d{5}\s*$/.test(place) ? place : (req._googlePlace && a.postcode ? req._googlePlace + ' ' + a.postcode : (place || req._googlePlace || null));
+      if (merged) { console.log('geocode nominatim OK', lat, lng, '->', merged); return res.json({ place: merged, status: 'OK', source: 'nominatim' }); }
       console.log('geocode nominatim no place', lat, lng, JSON.stringify(a));
     } else {
       console.log('geocode nominatim HTTP', r.status);
