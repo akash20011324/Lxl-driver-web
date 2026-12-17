@@ -5071,7 +5071,7 @@ async function viewLocations(main) {
     if (!eld) return { ...l, source: 'phone' };
     const phoneAge = Date.now() - Date.parse(l.updatedAt || 0);
     if (phoneAge > 120000 || Date.parse(eld.updatedAt) > Date.parse(l.updatedAt || 0) + 5000)
-      return { ...l, lat: eld.lat, lng: eld.lng, speedMph: eld.speedMph, heading: eld.heading ?? null, updatedAt: eld.updatedAt, eldPlace: eld.place || null, source: 'eld' };
+      return { ...l, lat: eld.lat, lng: eld.lng, speedMph: (Date.now() - Date.parse(eld.updatedAt) > 900000 ? 0 : eld.speedMph), heading: eld.heading ?? null, updatedAt: eld.updatedAt, eldPlace: eld.place || null, source: 'eld' };
     return { ...l, source: 'phone' };
   };
   const fmtMiles = (v) => Number(v).toLocaleString('en-US');
