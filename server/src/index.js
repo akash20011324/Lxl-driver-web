@@ -4653,6 +4653,7 @@ admin.get('/locations', (_req, res) => {
       `SELECT l.*, u.name AS driverName FROM locations l
        JOIN users u ON u.id = l.driverId
        WHERE u.role = 'driver'
+         AND COALESCE(u.phone, '') NOT IN ('555-010-2030', '5550102030', '555-010-2041', '5550102041')
        ORDER BY l.updatedAt DESC`,
     )
     .all();

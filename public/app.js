@@ -5069,7 +5069,8 @@ async function viewLocations(main) {
   const effectiveLoc = (l) => {
     const eld = l.eld && l.eld.lat != null && l.eld.lng != null ? l.eld : null;
     if (!eld) return { ...l, source: 'phone' };
-    if (Date.parse(eld.updatedAt) > Date.parse(l.updatedAt || 0) + 5000)
+    const phoneAge = Date.now() - Date.parse(l.updatedAt || 0);
+    if (phoneAge > 120000 || Date.parse(eld.updatedAt) > Date.parse(l.updatedAt || 0) + 5000)
       return { ...l, lat: eld.lat, lng: eld.lng, speedMph: eld.speedMph, heading: eld.heading ?? null, updatedAt: eld.updatedAt, eldPlace: eld.place || null, source: 'eld' };
     return { ...l, source: 'phone' };
   };
