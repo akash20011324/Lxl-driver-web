@@ -4888,7 +4888,7 @@ async function brokerTrackPayload(token) {
   // Phone GPS first; when it is stale (>15 min, app killed in the
   // background) and the truck's TRC ELD position is fresher, brokers
   // see the ELD position instead of a frozen pin (owner, 2026-12-17).
-  const LIVE_MS = 15 * 60 * 1000;
+  const LIVE_MS = 2 * 60 * 1000; // phone silent 2 min = lost; ELD pops up immediately (owner, 2026-12-17)
   const phoneLive = !!(loc && loc.updatedAt && Date.now() - Date.parse(loc.updatedAt) < LIVE_MS);
   const eld = eldTruck && eldTruck.eldLocationAt && eldTruck.eldLat != null && eldTruck.eldLng != null
     ? { lat: eldTruck.eldLat, lng: eldTruck.eldLng, speedMph: eldTruck.eldSpeedMph ?? null, heading: null, updatedAt: eldTruck.eldLocationAt, place: eldTruck.eldPlace ?? null, source: 'eld' }

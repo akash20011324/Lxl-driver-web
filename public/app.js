@@ -5049,10 +5049,11 @@ async function viewLocations(main) {
   // behind it and pops up only when the phone fix is lost/stale
   // (owner, 2026-12-17). ELD rows are labelled so they are never
   // mistaken for live phone GPS.
+  const PHONE_LOST_MS = 2 * 60 * 1000; // phone heartbeat is ~15s; 2 min silent = lost, ELD pops up immediately (owner, 2026-12-17)
   const effectiveLoc = (l) => {
     const eld = l.eld && l.eld.lat != null && l.eld.lng != null ? l.eld : null;
     if (!eld) return { ...l, source: 'phone' };
-    if (isLive(l)) return { ...l, source: 'phone' };
+    if (l.updatedAt && Date.now() - Date.parse(l.updatedAt) < PHONE_LOST_MS) return { ...l, source: 'phone' };
     if (Date.parse(eld.updatedAt) > Date.parse(l.updatedAt || 0))
       return { ...l, lat: eld.lat, lng: eld.lng, speedMph: eld.speedMph, heading: null, updatedAt: eld.updatedAt, eldPlace: eld.place || null, source: 'eld' };
     return { ...l, source: 'phone' };
