@@ -2924,7 +2924,7 @@ function ensureEldLocationSchema() {
     if (!cols.length) return;
     const add = (name, type) => { if (!cols.some((c) => c.name === name)) db.exec('ALTER TABLE trucks ADD COLUMN ' + name + ' ' + type); };
     add('eldLat', 'REAL'); add('eldLng', 'REAL'); add('eldPlace', 'TEXT');
-    add('eldSpeedMph', 'REAL'); add('eldLocationAt', 'TEXT');
+    add('eldSpeedMph', 'REAL'); add('eldLocationAt', 'TEXT'); add('eldHeading', 'REAL');
   } catch (e) { console.error('ELD location schema failed', e); }
 }
 ensureEldLocationSchema();
@@ -2997,8 +2997,31 @@ admin.post('/trucks/:id/eld-location', async (req, res) => {
     const g = await geocodePlace(placeText);
     if (g) { la = g.lat; ln = g.lng; }
   }
-  db.prepare('UPDATE trucks SET eldLat = ?, eldLng = ?, eldPlace = ?, eldSpeedMph = ?, eldLocationAt = ? WHERE id = ?')
-    .run(la, ln, placeText, speed, at, truck.id);
+  // TRC shows no speed/heading: derive both from successive ELD fixes
+  // (distance + bearing between the stored fix and this one). Town-level
+  // pins make this approximate, so smooth it and cap at sane truck speed.
+  let heading = truck.eldHeading ?? null;
+  if (speed === null && la !== null && truck.eldLat != null && truck.eldLng != null && truck.eldLocationAt) {
+    const dtH = (Date.parse(at) - Date.parse(truck.eldLocationAt)) / 3600000;
+    if (dtH >= 20 / 3600 && dtH <= 2) {
+      const R = 3958.8, rad = Math.PI / 180;
+      const dLat = (la - truck.eldLat) * rad, dLng = (ln - truck.eldLng) * rad;
+      const a = Math.sin(dLat / 2) ** 2 + Math.cos(truck.eldLat * rad) * Math.cos(la * rad) * Math.sin(dLng / 2) ** 2;
+      const miles = 2 * R * Math.asin(Math.sqrt(a));
+      const mph = miles / dtH;
+      if (mph <= 95) {
+        speed = truck.eldSpeedMph != null && dtH < 0.25 ? Math.round((truck.eldSpeedMph + mph) / 2) : Math.round(mph);
+        if (miles > 0.05) {
+          const y = Math.sin(dLng) * Math.cos(la * rad);
+          const x = Math.cos(truck.eldLat * rad) * Math.sin(la * rad) - Math.sin(truck.eldLat * rad) * Math.cos(la * rad) * Math.cos(dLng);
+          heading = Math.round((Math.atan2(y, x) / rad + 360) % 360);
+        }
+      }
+    }
+  }
+  if (speed === null) speed = truck.eldSpeedMph ?? null;
+  db.prepare('UPDATE trucks SET eldLat = ?, eldLng = ?, eldPlace = ?, eldSpeedMph = ?, eldHeading = ?, eldLocationAt = ? WHERE id = ?')
+    .run(la, ln, placeText, speed, heading, at, truck.id);
   res.json(serializeTruck(db.prepare('SELECT * FROM trucks WHERE id = ?').get(truck.id)));
 });
 
@@ -4655,7 +4678,7 @@ admin.get('/locations', (_req, res) => {
         engineHours: truck ? (truck.engineHours ?? null) : null,
         eld: truck && truck.eldLocationAt ? {
           lat: truck.eldLat ?? null, lng: truck.eldLng ?? null,
-          place: truck.eldPlace ?? null, speedMph: truck.eldSpeedMph ?? null,
+          place: truck.eldPlace ?? null, speedMph: truck.eldSpeedMph ?? null, heading: truck.eldHeading ?? null,
           updatedAt: truck.eldLocationAt,
         } : null,
       };
@@ -4907,7 +4930,7 @@ async function brokerTrackPayload(token) {
   // see the ELD position instead of a frozen pin (owner, 2026-12-17).
   const phoneLive = false; // fresher-fix-wins below, phone wins within 5s (owner, 2026-12-17)
   const eld = eldTruck && eldTruck.eldLocationAt && eldTruck.eldLat != null && eldTruck.eldLng != null
-    ? { lat: eldTruck.eldLat, lng: eldTruck.eldLng, speedMph: eldTruck.eldSpeedMph ?? null, heading: null, updatedAt: eldTruck.eldLocationAt, place: eldTruck.eldPlace ?? null, source: 'eld' }
+    ? { lat: eldTruck.eldLat, lng: eldTruck.eldLng, speedMph: eldTruck.eldSpeedMph ?? null, heading: eldTruck.eldHeading ?? null, updatedAt: eldTruck.eldLocationAt, place: eldTruck.eldPlace ?? null, source: 'eld' }
     : null;
   let location = loc ? { lat: loc.lat, lng: loc.lng, speedMph: loc.speedMph, heading: loc.heading, updatedAt: loc.updatedAt, source: 'phone' } : null;
   if (eld && (!location || Date.parse(eld.updatedAt) > Date.parse(location.updatedAt) + 5000)) location = eld;

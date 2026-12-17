@@ -5056,7 +5056,7 @@ async function viewLocations(main) {
     const eld = l.eld && l.eld.lat != null && l.eld.lng != null ? l.eld : null;
     if (!eld) return { ...l, source: 'phone' };
     if (Date.parse(eld.updatedAt) > Date.parse(l.updatedAt || 0) + 5000)
-      return { ...l, lat: eld.lat, lng: eld.lng, speedMph: eld.speedMph, heading: null, updatedAt: eld.updatedAt, eldPlace: eld.place || null, source: 'eld' };
+      return { ...l, lat: eld.lat, lng: eld.lng, speedMph: eld.speedMph, heading: eld.heading ?? null, updatedAt: eld.updatedAt, eldPlace: eld.place || null, source: 'eld' };
     return { ...l, source: 'phone' };
   };
   const fmtMiles = (v) => Number(v).toLocaleString('en-US');
