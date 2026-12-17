@@ -4895,7 +4895,7 @@ async function reversePlace(lat, lng) {
   }
   if (!place || !/\d{5}\s*$/.test(place)) {
     try {
-      const r = await fetch('https://nominatim.openstreetmap.org/reverse?format=json&lat=' + lat + '&lon=' + lng + '&zoom=14&addressdetails=1', { headers: { 'User-Agent': 'LXL-Driver/1.0 (lubanaxpress.com)' } });
+      const r = await fetch('https://nominatim.openstreetmap.org/reverse?format=json&lat=' + lat + '&lon=' + lng + '&zoom=18&addressdetails=1', { headers: { 'User-Agent': 'LXL-Driver/1.0 (lubanaxpress.com)' } });
       if (r.ok) {
         const j = await r.json();
         const a = j.address || {};
@@ -5014,7 +5014,7 @@ admin.get('/geocode', async (req, res) => {
     console.log('geocode google skipped: NO_KEY');
   }
   try {
-    const r = await fetch('https://nominatim.openstreetmap.org/reverse?format=json&lat=' + lat + '&lon=' + lng + '&zoom=14&addressdetails=1', { headers: { 'User-Agent': 'LXL-Driver/1.0 (lubanaxpress.com)' } });
+    const r = await fetch('https://nominatim.openstreetmap.org/reverse?format=json&lat=' + lat + '&lon=' + lng + '&zoom=18&addressdetails=1', { headers: { 'User-Agent': 'LXL-Driver/1.0 (lubanaxpress.com)' } });
     if (r.ok) {
       const j = await r.json();
       const a = j.address || {};
