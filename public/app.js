@@ -5018,7 +5018,7 @@ async function viewLocations(main) {
   document.body.classList.add('loc-bg'); // daytime highway photo + liquid glass (removed on view switch)
   ensureLocBgLayer();
   main.innerHTML = '<div class="loc-page">' +
-    '<div class="loc-head"><div class="loc-head-text"><h1>Tracking</h1><p class="muted">Live locations of your drivers — last known position shows even after a driver signs out. Refreshes every 10 seconds. The road colours on the map are live traffic.</p></div>' +
+    '<div class="loc-head"><div class="loc-head-text"><h1>Tracking</h1><p class="muted">Live locations of your drivers — last known position shows even after a driver signs out. Refreshes every 5 seconds. The road colours on the map are live traffic.</p></div>' +
     '<button class="btn loc-add-broker" id="addBrokerBtn" type="button">+ Add broker</button></div>' +
     '<div class="loc-layout" id="locLayout">' +
       '<div class="loc-map-panel"><div id="map"></div><p class="small loc-map-note" id="locMapNote" style="display:none"></p></div>' +
@@ -5049,12 +5049,13 @@ async function viewLocations(main) {
   // behind it and pops up only when the phone fix is lost/stale
   // (owner, 2026-12-17). ELD rows are labelled so they are never
   // mistaken for live phone GPS.
-  const PHONE_LOST_MS = 2 * 60 * 1000; // phone heartbeat is ~15s; 2 min silent = lost, ELD pops up immediately (owner, 2026-12-17)
+  // Whichever fix is fresher shows, phone wins within 5s: phone lost ->
+  // ELD pops up in ~5s; phone back -> flips back to phone right away.
+  // Phone is main priority, ELD is backup only (owner, 2026-12-17).
   const effectiveLoc = (l) => {
     const eld = l.eld && l.eld.lat != null && l.eld.lng != null ? l.eld : null;
     if (!eld) return { ...l, source: 'phone' };
-    if (l.updatedAt && Date.now() - Date.parse(l.updatedAt) < PHONE_LOST_MS) return { ...l, source: 'phone' };
-    if (Date.parse(eld.updatedAt) > Date.parse(l.updatedAt || 0))
+    if (Date.parse(eld.updatedAt) > Date.parse(l.updatedAt || 0) + 5000)
       return { ...l, lat: eld.lat, lng: eld.lng, speedMph: eld.speedMph, heading: null, updatedAt: eld.updatedAt, eldPlace: eld.place || null, source: 'eld' };
     return { ...l, source: 'phone' };
   };
@@ -5256,7 +5257,7 @@ async function viewLocations(main) {
   if (addBrokerBtn) addBrokerBtn.addEventListener('click', () => openBrokerModal());
   renderBrokerAccesses();
   await loadLocs();
-  addTimer(loadLocs, 10000);
+  addTimer(loadLocs, 5000);
 }
 
 /* ---------- Broker tracking access (Tracking page) ---------- */
