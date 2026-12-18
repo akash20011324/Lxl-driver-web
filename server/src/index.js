@@ -2950,11 +2950,15 @@ async function geocodePlace(place) {
   const q = eldPlaceQuery(place);
   if (!q) return null;
   try {
-    const r = await fetch('https://nominatim.openstreetmap.org/search?format=json&limit=1&countrycodes=us&q=' + encodeURIComponent(q), { headers: { 'User-Agent': 'LXL-Driver/1.0 (lubanaxpress.com)' } });
+    const r = await fetch('https://nominatim.openstreetmap.org/search?format=json&limit=5&countrycodes=us&q=' + encodeURIComponent(q), { headers: { 'User-Agent': 'LXL-Driver/1.0 (lubanaxpress.com)' } });
     if (!r.ok) return null;
     const j = await r.json();
     if (Array.isArray(j) && j.length) {
-      const lat = Number(j[0].lat), lng = Number(j[0].lon);
+      // Nominatim ranks counties above same-name towns (Osceola County IA
+      // beat Osceola IA, pinning 1302 ~200mi off) — prefer the town itself.
+      const town = j.find((x) => ['city', 'town', 'village', 'hamlet', 'suburb'].includes(x.addresstype))
+        || j.find((x) => !['county', 'state', 'country'].includes(x.addresstype)) || j[0];
+      const lat = Number(town.lat), lng = Number(town.lon);
       if (Number.isFinite(lat) && Number.isFinite(lng)) {
         const off = eldOffset(place);
         if (off && off.miles > 0) {
