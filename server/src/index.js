@@ -3463,13 +3463,14 @@ function cashAllEntries() {
 function truckMonthlyFor(monthParam, entries, advanceRows, deadheadByDriver) {
   const inMonth = (e) => (e.date || '').startsWith(monthParam);
   const truckRows = db.prepare('SELECT * FROM trucks ORDER BY unitNumber').all();
-  const loadsInMonth = truckRows.map((t) => (t.driverId ? db.prepare('SELECT COUNT(*) AS n FROM loads WHERE driverId = ? AND substr(pickupAt, 1, 7) = ?').get(t.driverId, monthParam).n : 0));
+  const loadsInMonth = truckRows.map((t) => (t.driverId ? db.prepare("SELECT COUNT(*) AS n FROM loads WHERE driverId = ? AND status != 'cancelled' AND substr(pickupAt, 1, 7) = ?").get(t.driverId, monthParam).n : 0));
   const totalLoadsMonth = loadsInMonth.reduce((s, n) => s + n, 0);
   const trucks = truckRows.map((t, ti) => {
     const trips = t.driverId ? db.prepare(
       `SELECT l.id AS loadId, l.reference AS reference, rc.rateCents AS rateCents, l.miles AS miles FROM loads l
-       JOIN rate_confirmations rc ON rc.loadId = l.id
-       WHERE l.driverId = ? AND rc.rateCents IS NOT NULL AND substr(rc.pickupDate, 1, 7) = ? ORDER BY l.id DESC`,
+       JOIN (SELECT loadId, MAX(id) AS id FROM rate_confirmations WHERE loadId IS NOT NULL GROUP BY loadId) latest ON latest.loadId = l.id
+       JOIN rate_confirmations rc ON rc.id = latest.id
+       WHERE l.driverId = ? AND l.status != 'cancelled' AND rc.rateCents IS NOT NULL AND substr(l.pickupAt, 1, 7) = ? ORDER BY l.id DESC`,
     ).all(t.driverId, monthParam).map((trip) => {
       const parts = tripProfitParts(trip);
       return { loadId: trip.loadId, reference: trip.reference, rateCents: trip.rateCents, miles: trip.miles > 0 ? trip.miles : null, fuelCents: parts.fuelCents, driverPayCents: parts.driverPayCents, otherCents: parts.otherCents, expensesCents: parts.expensesCents, profitCents: trip.rateCents - parts.expensesCents };
@@ -3596,8 +3597,9 @@ admin.get('/cashflow', async (req, res) => {
   const trucksOut = truckRows.map((t) => {
     const trips = t.driverId ? db.prepare(
       `SELECT l.id AS loadId, l.reference AS reference, rc.rateCents AS rateCents, l.miles AS miles FROM loads l
-       JOIN rate_confirmations rc ON rc.loadId = l.id
-       WHERE l.driverId = ? AND rc.rateCents IS NOT NULL ORDER BY l.id DESC`,
+       JOIN (SELECT loadId, MAX(id) AS id FROM rate_confirmations WHERE loadId IS NOT NULL GROUP BY loadId) latest ON latest.loadId = l.id
+       JOIN rate_confirmations rc ON rc.id = latest.id
+       WHERE l.driverId = ? AND l.status != 'cancelled' AND rc.rateCents IS NOT NULL ORDER BY l.id DESC`,
     ).all(t.driverId).map((trip) => {
       const parts = tripProfitParts(trip);
       return { loadId: trip.loadId, reference: trip.reference, rateCents: trip.rateCents, miles: trip.miles > 0 ? trip.miles : null, fuelCents: parts.fuelCents, driverPayCents: parts.driverPayCents, otherCents: parts.otherCents, expensesCents: parts.expensesCents, profitCents: trip.rateCents - parts.expensesCents };
