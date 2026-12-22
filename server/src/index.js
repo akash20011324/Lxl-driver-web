@@ -10979,8 +10979,8 @@ function extractRcStopDetail(text, place, loadRef, expectedDate, cutIdx, kind) {
   out.time = rcFindStopTime(win, out.date || expectedDate);
   const bareRef = loadRef ? String(loadRef).toUpperCase().replace(/^LXL-/, '') : null;
   const numRes = [
-    /\b(?:pickup|delivery|facility|shipper|consignee|receiver|pu|dl)\s*(?:ref(?:erence)?|confirmation|appt(?:ointment)?)?\s*(?:#|no\.?|number|:)\s*:?\s*([A-Z0-9][A-Z0-9-]{2,24})/i,
-    /\b(?:ref(?:erence)?|confirmation|po|appt(?:ointment)?)\s*(?:#|no\.?|number|:)\s*:?\s*([A-Z0-9][A-Z0-9-]{2,24})/i,
+    /\b(?:pick[\s-]?up|delivery|drop[\s-]?off|facility|shipper|consignee|receiver|pu|dl)\s*(?:ref(?:erence)?|confirmation|appt(?:ointment)?|order|bol)?\s*(?:#|no\.?|number|:)\s*:?\s*([A-Z0-9][A-Z0-9-]{2,24})/i,
+    /\b(?:ref(?:erence)?|confirmation|po|appt(?:ointment)?|order|bol|pro|shipment)\s*(?:#|no\.?|number|:)\s*:?\s*([A-Z0-9][A-Z0-9-]{2,24})/i,
   ];
   for (const re of numRes) {
     // Iterate every match: an early label bleed ("Shipper: Delta
@@ -11177,7 +11177,7 @@ async function backfillLoadFromRcFile(load, fileBuffer, subject, opts) {
 async function backfillRcLoadDetails() {
   try {
     db.prepare('CREATE TABLE IF NOT EXISTS one_off_jobs (name TEXT PRIMARY KEY, doneAt TEXT)').run();
-    if (db.prepare('SELECT name FROM one_off_jobs WHERE name = ?').get('rc-load-details-backfill-2026-12-22')) return;
+    if (db.prepare('SELECT name FROM one_off_jobs WHERE name = ?').get('rc-load-details-backfill-2026-12-22-v2')) return;
     const rows = db.prepare(
       `SELECT r.id AS rcId, r.loadId, f.storedFilename FROM rate_confirmations r
        JOIN loads l ON l.id = r.loadId
@@ -11204,7 +11204,7 @@ async function backfillRcLoadDetails() {
       } catch (e) { console.error('rc-load-details-backfill row failed', row.rcId, e && e.message); }
     }
     console.log(`rc-load-details-backfill: checked ${seen.size} loads, filled ${filled}`);
-    db.prepare('INSERT INTO one_off_jobs (name, doneAt) VALUES (?, ?)').run('rc-load-details-backfill-2026-12-22', new Date().toISOString());
+    db.prepare('INSERT INTO one_off_jobs (name, doneAt) VALUES (?, ?)').run('rc-load-details-backfill-2026-12-22-v2', new Date().toISOString());
   } catch (e) { console.error('rc-load-details-backfill failed', e); }
 }
 function resolveImportedDriverId(f) {
