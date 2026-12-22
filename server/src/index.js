@@ -3478,7 +3478,12 @@ const RC_RATE_JOIN = `LEFT JOIN rate_confirmations rc ON rc.id = (
 // Loads count set, active loads included (owner, 2026-12-22: 1302's
 // December revenue was missing his active loads).
 function truckTripsFor(driverId, range) {
-  const rangeSql = range ? ' AND substr(l.pickupAt, 1, 10) >= ? AND substr(l.pickupAt, 1, 10) <= ?' : '';
+  // Monthly/all-time attribute by pickup date; Trucks Weekly attributes
+  // by delivery date, Mon-Mon (owner, 2026-12-22): delivered Tue through
+  // the following Mon inclusive, so a Monday delivery closes that week.
+  const rangeSql = !range ? '' : range.by === 'delivery'
+    ? ' AND substr(l.deliveryAt, 1, 10) > ? AND substr(l.deliveryAt, 1, 10) <= ?'
+    : ' AND substr(l.pickupAt, 1, 10) >= ? AND substr(l.pickupAt, 1, 10) <= ?';
   const args = range ? [driverId, range.start, range.end] : [driverId];
   return db.prepare(
     `SELECT l.id AS loadId, l.reference AS reference, COALESCE(rc.rateCents, 0) AS rateCents, l.miles AS miles
@@ -3522,8 +3527,11 @@ function monthRange(monthParam) {
   return { start: monthParam + '-01', end: monthParam + '-' + String(last).padStart(2, '0') };
 }
 
-// Week (owner, 2026-12-22): Monday-Sunday, default the current week
-// (Eastern date). Any date in the week normalizes to its Monday.
+// Week (owner, 2026-12-22): Monday to the following Monday, by
+// DELIVERY date — pick up Mon, deliver Wed; Wed->Fri; Fri->Mon, and
+// that Monday delivery counts in (closes) the week. Load set is
+// deliveryAt in (start, end]: Tue through next Mon. Default the
+// current week (Eastern date); any date normalizes to its start Monday.
 function weekRange(weekParam) {
   let base;
   if (/^\d{4}-\d{2}-\d{2}$/.test(weekParam || '')) {
@@ -3536,34 +3544,40 @@ function weekRange(weekParam) {
   }
   const dow = (base.getUTCDay() + 6) % 7; // Monday = 0
   const monday = new Date(base); monday.setUTCDate(monday.getUTCDate() - dow);
-  const sunday = new Date(monday); sunday.setUTCDate(sunday.getUTCDate() + 6);
-  return { start: monday.toISOString().slice(0, 10), end: sunday.toISOString().slice(0, 10) };
+  const nextMonday = new Date(monday); nextMonday.setUTCDate(nextMonday.getUTCDate() + 7);
+  const tuesday = new Date(monday); tuesday.setUTCDate(tuesday.getUTCDate() + 1);
+  return { start: monday.toISOString().slice(0, 10), end: nextMonday.toISOString().slice(0, 10), entryStart: tuesday.toISOString().slice(0, 10), by: 'delivery' };
 }
 
-// Per-truck profit for one pickup-date range (a month or a Mon-Sun
-// week) — identical definitions either way (owner, 2026-12-22:
-// weekly spot like the monthly, 2-3 loads a week).
+// Per-truck profit for one range: a pickup-date month, or the
+// Mon-Mon delivery-date week (owner, 2026-12-22: weekly spot like
+// the monthly, 2-3 loads a week, Monday delivery closes the week).
+// Fuel/pay/maint/other follow the range's load set; unattached and
+// truck-tagged entries use the Tue-Mon entry window for weeks.
 function truckRangeFor(range, entries, deadheadByDriver) {
   const truckRows = db.prepare('SELECT * FROM trucks ORDER BY unitNumber').all();
-  const loadsInPeriod = truckRows.map((t) => (t.driverId ? db.prepare("SELECT COUNT(*) AS n FROM loads WHERE driverId = ? AND status != 'cancelled' AND substr(pickupAt, 1, 10) >= ? AND substr(pickupAt, 1, 10) <= ?").get(t.driverId, range.start, range.end).n : 0));
+  const dateCol = range.by === 'delivery' ? 'deliveryAt' : 'pickupAt';
+  const loOp = range.by === 'delivery' ? '>' : '>=';
+  const entryRange = { start: range.entryStart || range.start, end: range.end };
+  const loadsInPeriod = truckRows.map((t) => (t.driverId ? db.prepare(`SELECT COUNT(*) AS n FROM loads WHERE driverId = ? AND status != 'cancelled' AND substr(${dateCol}, 1, 10) ${loOp} ? AND substr(${dateCol}, 1, 10) <= ?`).get(t.driverId, range.start, range.end).n : 0));
   const trucks = truckRows.map((t, ti) => {
     const trips = t.driverId ? truckTripsFor(t.driverId, range) : [];
     const loadIds = new Set(trips.map((x) => x.loadId));
     const revenueCents = trips.reduce((s, x) => s + x.rateCents, 0);
-    const unattachedFuelCents = t.driverId ? db.prepare("SELECT COALESCE(SUM(amountCents), 0) AS s FROM documents WHERE kind = 'fuel_receipt' AND loadId IS NULL AND driverId = ? AND substr(createdAt, 1, 10) >= ? AND substr(createdAt, 1, 10) <= ?").get(t.driverId, range.start, range.end).s : 0;
+    const unattachedFuelCents = t.driverId ? db.prepare("SELECT COALESCE(SUM(amountCents), 0) AS s FROM documents WHERE kind = 'fuel_receipt' AND loadId IS NULL AND driverId = ? AND substr(createdAt, 1, 10) >= ? AND substr(createdAt, 1, 10) <= ?").get(t.driverId, entryRange.start, entryRange.end).s : 0;
     const fuelCents = trips.reduce((s, x) => s + x.fuelCents, 0) + unattachedFuelCents;
     // Driver pay is for ALL the loads the driver did in the period
     // (owner, 2026-11-17) — not only the ones with a rate con — so it
     // is summed over every load on the loads table for the period.
-    const periodLoadMiles = t.driverId ? db.prepare("SELECT COALESCE(SUM(miles), 0) AS s FROM loads WHERE driverId = ? AND status != 'cancelled' AND miles > 0 AND substr(pickupAt, 1, 10) >= ? AND substr(pickupAt, 1, 10) <= ?").get(t.driverId, range.start, range.end).s : 0;
+    const periodLoadMiles = t.driverId ? db.prepare(`SELECT COALESCE(SUM(miles), 0) AS s FROM loads WHERE driverId = ? AND status != 'cancelled' AND miles > 0 AND substr(${dateCol}, 1, 10) ${loOp} ? AND substr(${dateCol}, 1, 10) <= ?`).get(t.driverId, range.start, range.end).s : 0;
     // Deadhead legs into the period's pickups count in the driver's
     // miles and pay too (owner, 2026-11-19) — precomputed by the
     // caller because the routing lookup is async.
     const periodDeadheadMiles = t.driverId && deadheadByDriver ? (deadheadByDriver.get(t.driverId) || 0) : 0;
     const driverPayCents = Math.round((periodLoadMiles + periodDeadheadMiles) * DRIVER_PAY_PER_MILE_CENTS);
-    const maintCents = truckCostCents(entries, t.id, loadIds, range, ['Maintenance', 'Repairs'], null);
+    const maintCents = truckCostCents(entries, t.id, loadIds, entryRange, ['Maintenance', 'Repairs'], null);
     const knownM = new Set(['Driver pay', 'Maintenance', 'Repairs']);
-    const otherCents = truckCostCents(entries, t.id, loadIds, range, null, (c) => knownM.has(c) || c.startsWith('Fuel'));
+    const otherCents = truckCostCents(entries, t.id, loadIds, entryRange, null, (c) => knownM.has(c) || c.startsWith('Fuel'));
     const costs = fuelCents + driverPayCents + maintCents + otherCents;
     return { truckId: t.id, unitNumber: t.unitNumber, trips, revenueCents, fuelCents, driverPayCents, loadedMiles: periodLoadMiles, deadheadMiles: periodDeadheadMiles, maintCents, otherCents, profitCents: revenueCents - costs, loadsInPeriod: loadsInPeriod[ti], loadsInMonth: loadsInPeriod[ti] };
   });
@@ -3800,8 +3814,8 @@ admin.get('/cashflow/report.csv', async (req, res) => {
     const tm = weeklySection
       ? (() => { const r = truckRangeFor(week, entries, deadheadMonthMap); return { trucks: r.trucks }; })()
       : truckMonthlyFor(monthParam, entries, advanceRows, deadheadMonthMap);
-    L.push(q('LXL Cash Flow — Per-truck — ' + (weeklySection ? 'week of ' + week.start + ' to ' + week.end + ' (Mon-Sun)' : monthParam)));
-    L.push(q('Fuel note: per-truck fuel is the driver fuel receipts (on his loads plus unattached); the company Cash Flow fuel is the Pilot weekly bill. Revenue is booked rate-con revenue for loads picked up in the ' + (weeklySection ? 'week' : 'month') + ', active loads included.'));
+    L.push(q('LXL Cash Flow — Per-truck — ' + (weeklySection ? 'week of ' + week.start + ' to ' + week.end + ' (Mon-Mon, by delivery)' : monthParam)));
+    L.push(q('Fuel note: per-truck fuel is the driver fuel receipts (on his loads plus unattached); the company Cash Flow fuel is the Pilot weekly bill. Revenue is booked rate-con revenue for loads ' + (weeklySection ? 'delivered Tue through the following Mon (Monday delivery closes the week)' : 'picked up in the month') + ', active loads included.'));
     L.push(['Truck', 'Loads', 'Revenue', 'Fuel (receipts)', 'Driver pay', 'Maintenance and repairs', 'Other', 'Profit', 'Margin'].map(q).join(','));
     for (const t of tm.trucks) L.push(['Truck ' + t.unitNumber, t.loadsInPeriod != null ? t.loadsInPeriod : t.loadsInMonth, money(t.revenueCents), money(t.fuelCents), money(t.driverPayCents), money(t.maintCents), money(t.otherCents), money(t.profitCents), t.revenueCents ? Math.round((t.profitCents / t.revenueCents) * 100) + '%' : ''].map(q).join(','));
     L.push('');
@@ -5610,11 +5624,16 @@ async function rangeDeadheadByDriver(range) {
   // to the next period's first load counts then) — period pay then
   // sums to the all-time pay instead of dropping boundary legs.
   const out = new Map();
-  const driverIds = db.prepare("SELECT DISTINCT driverId FROM loads WHERE driverId IS NOT NULL AND status != 'cancelled' AND substr(pickupAt, 1, 10) >= ? AND substr(pickupAt, 1, 10) <= ?").all(range.start, range.end).map((r) => r.driverId);
+  const byDelivery = range.by === 'delivery';
+  const dateCol = byDelivery ? 'deliveryAt' : 'pickupAt';
+  const loOp = byDelivery ? '>' : '>=';
+  const driverIds = db.prepare(`SELECT DISTINCT driverId FROM loads WHERE driverId IS NOT NULL AND status != 'cancelled' AND substr(${dateCol}, 1, 10) ${loOp} ? AND substr(${dateCol}, 1, 10) <= ?`).all(range.start, range.end).map((r) => r.driverId);
   for (const driverId of driverIds) {
     const loads = loadsInPickupOrder(driverId, { statuses: ['active', 'completed'] });
     const legs = await deadheadLegsFor(loads);
-    out.set(driverId, sumLegMiles(legs.filter((leg) => { const d = String(leg.toLoad.pickupAt || '').slice(0, 10); return d >= range.start && d <= range.end; })));
+    // Weekly: the leg into a load delivered in the Mon-Mon week counts
+    // with that load; monthly: leg into a pickup in the month.
+    out.set(driverId, sumLegMiles(legs.filter((leg) => { const d = String((byDelivery ? leg.toLoad.deliveryAt : leg.toLoad.pickupAt) || '').slice(0, 10); return byDelivery ? (d > range.start && d <= range.end) : (d >= range.start && d <= range.end); })));
   }
   return out;
 }

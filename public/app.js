@@ -4376,7 +4376,8 @@ async function viewCashflow(main) {
     if (!cfWeek.start) return 'this week';
     const fmt = (ds, withYear) => new Date(ds + 'T12:00:00').toLocaleDateString('en-US', withYear ? { month: 'short', day: 'numeric', year: 'numeric' } : { month: 'short', day: 'numeric' });
     const sameMonth = cfWeek.start.slice(0, 7) === cfWeek.end.slice(0, 7);
-    return 'Week of ' + fmt(cfWeek.start, false) + '–' + (sameMonth ? new Date(cfWeek.end + 'T12:00:00').getDate() : fmt(cfWeek.end, false)) + ', ' + cfWeek.end.slice(0, 4);
+    const sameYear = cfWeek.start.slice(0, 4) === cfWeek.end.slice(0, 4);
+    return 'Week of ' + fmt(cfWeek.start, !sameYear) + ' – ' + (sameMonth ? new Date(cfWeek.end + 'T12:00:00').getDate() : fmt(cfWeek.end, false)) + ', ' + cfWeek.end.slice(0, 4) + ' (Mon–Mon, by delivery)';
   })();
   const totals = d.totals || { inGroups: [], outGroups: [] };
   const loads = d.loads || [];
