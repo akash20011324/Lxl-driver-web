@@ -3552,8 +3552,14 @@ function weekRange(weekParam) {
 // Per-truck profit for one range: a pickup-date month, or the
 // Mon-Mon delivery-date week (owner, 2026-12-22: weekly spot like
 // the monthly, 2-3 loads a week, Monday delivery closes the week).
-// Fuel/pay/maint/other follow the range's load set; unattached and
-// truck-tagged entries use the Tue-Mon entry window for weeks.
+// Monthly fuel follows the month's load set + unattached receipts
+// dated in the month. Weekly fuel is fuel actually bought that
+// week (owner, 2026-12-22: weekly fuel showed too low): every fuel
+// receipt for the truck's driver dated in the Tue-Mon window,
+// attached to any load or unattached, counted once — fueling up
+// Friday for a load delivered after Monday still counts that week.
+// Pay/maint/other follow the range's load set; truck-tagged entries
+// use the Tue-Mon entry window for weeks.
 function truckRangeFor(range, entries, deadheadByDriver) {
   const truckRows = db.prepare('SELECT * FROM trucks ORDER BY unitNumber').all();
   const dateCol = range.by === 'delivery' ? 'deliveryAt' : 'pickupAt';
@@ -3565,7 +3571,21 @@ function truckRangeFor(range, entries, deadheadByDriver) {
     const loadIds = new Set(trips.map((x) => x.loadId));
     const revenueCents = trips.reduce((s, x) => s + x.rateCents, 0);
     const unattachedFuelCents = t.driverId ? db.prepare("SELECT COALESCE(SUM(amountCents), 0) AS s FROM documents WHERE kind = 'fuel_receipt' AND loadId IS NULL AND driverId = ? AND substr(createdAt, 1, 10) >= ? AND substr(createdAt, 1, 10) <= ?").get(t.driverId, entryRange.start, entryRange.end).s : 0;
-    const fuelCents = trips.reduce((s, x) => s + x.fuelCents, 0) + unattachedFuelCents;
+    // Weekly: all of the driver's fuel receipts dated in the Tue-Mon
+    // window, attached or not (attribution: the attached load's
+    // driver, else the uploading driver — admin-filed receipts sit
+    // under the load's driver). Non-fuel expense receipts filed as
+    // kind 'fuel_receipt' with another category are not fuel.
+    const weeklyFuelCents = t.driverId ? db.prepare(
+      `SELECT COALESCE(SUM(d.amountCents), 0) AS s FROM documents d
+       LEFT JOIN loads l ON l.id = d.loadId
+       WHERE d.kind = 'fuel_receipt' AND (d.category IS NULL OR d.category = 'fuel')
+         AND COALESCE(l.driverId, d.driverId) = ?
+         AND substr(d.createdAt, 1, 10) >= ? AND substr(d.createdAt, 1, 10) <= ?`,
+    ).get(t.driverId, entryRange.start, entryRange.end).s : 0;
+    const fuelCents = range.by === 'delivery'
+      ? weeklyFuelCents
+      : trips.reduce((s, x) => s + x.fuelCents, 0) + unattachedFuelCents;
     // Driver pay is for ALL the loads the driver did in the period
     // (owner, 2026-11-17) — not only the ones with a rate con — so it
     // is summed over every load on the loads table for the period.
@@ -3815,7 +3835,7 @@ admin.get('/cashflow/report.csv', async (req, res) => {
       ? (() => { const r = truckRangeFor(week, entries, deadheadMonthMap); return { trucks: r.trucks }; })()
       : truckMonthlyFor(monthParam, entries, advanceRows, deadheadMonthMap);
     L.push(q('LXL Cash Flow — Per-truck — ' + (weeklySection ? 'week of ' + week.start + ' to ' + week.end + ' (Mon-Mon, by delivery)' : monthParam)));
-    L.push(q('Fuel note: per-truck fuel is the driver fuel receipts (on his loads plus unattached); the company Cash Flow fuel is the Pilot weekly bill. Revenue is booked rate-con revenue for loads ' + (weeklySection ? 'delivered Tue through the following Mon (Monday delivery closes the week)' : 'picked up in the month') + ', active loads included.'));
+    L.push(q('Fuel note: per-truck fuel is the driver fuel receipts' + (weeklySection ? ' by receipt date in the Tue-Mon week (attached to any load or unattached)' : ' (on his loads plus unattached)') + '; the company Cash Flow fuel is the Pilot weekly bill. Revenue is booked rate-con revenue for loads ' + (weeklySection ? 'delivered Tue through the following Mon (Monday delivery closes the week)' : 'picked up in the month') + ', active loads included.'));
     L.push(['Truck', 'Loads', 'Revenue', 'Fuel (receipts)', 'Driver pay', 'Maintenance and repairs', 'Other', 'Profit', 'Margin'].map(q).join(','));
     for (const t of tm.trucks) L.push(['Truck ' + t.unitNumber, t.loadsInPeriod != null ? t.loadsInPeriod : t.loadsInMonth, money(t.revenueCents), money(t.fuelCents), money(t.driverPayCents), money(t.maintCents), money(t.otherCents), money(t.profitCents), t.revenueCents ? Math.round((t.profitCents / t.revenueCents) * 100) + '%' : ''].map(q).join(','));
     L.push('');
