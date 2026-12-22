@@ -4507,10 +4507,10 @@ async function viewCashflow(main) {
   const cf6IncTiles = [...(mo.inGroups || [])].sort((a, b) => b.amountCents - a.amountCents).map((g) => cf6Tile(g.category, g.amountCents, 'pos')).join('');
   const cf6TruckRows = truckMonthStats.map((t) => '<tr><td><strong>' + esc(t.unitNumber) + '</strong></td><td class="n">' + (t.loadsInMonth != null ? t.loadsInMonth : (t.trips ? t.trips.length : 0)) + '</td><td class="n">' + fmtMoney(t.revenueCents) + '</td><td class="n">' + fmtMoney(t.fuelCents) + '</td><td class="n">' + fmtMoney(t.driverPayCents) + '</td><td class="n">' + fmtMoney(t.maintCents) + '</td><td class="n">' + fmtMoney(t.otherCents) + '</td><td class="n" style="color:' + (t.profitCents >= 0 ? '#4ade80' : '#f87171') + ';font-weight:800">' + fmtMoney(t.profitCents) + '</td><td class="n">' + (t.revenueCents ? Math.round((t.profitCents / t.revenueCents) * 100) + '%' : '—') + '</td></tr>').join('');
   const cf6TruckWeekRows = truckWeekStats.map((t) => '<tr><td><strong>' + esc(t.unitNumber) + '</strong></td><td class="n">' + (t.loadsInPeriod != null ? t.loadsInPeriod : (t.trips ? t.trips.length : 0)) + '</td><td class="n">' + fmtMoney(t.revenueCents) + '</td><td class="n">' + fmtMoney(t.fuelCents) + '</td><td class="n">' + fmtMoney(t.driverPayCents) + '</td><td class="n">' + fmtMoney(t.maintCents) + '</td><td class="n">' + fmtMoney(t.otherCents) + '</td><td class="n" style="color:' + (t.profitCents >= 0 ? '#4ade80' : '#f87171') + ';font-weight:800">' + fmtMoney(t.profitCents) + '</td><td class="n">' + (t.revenueCents ? Math.round((t.profitCents / t.revenueCents) * 100) + '%' : '—') + '</td></tr>').join('');
-  const allTimeWall = cf6Tile('Booked (rate cons)', d.bookedCents || 0, '') +
-    cf6Tile('Received', d.receivedCents || 0, 'pos') +
+  const allTimeWall = cf6Tile('Booked (rate cons)', d.bookedCents || 0, '', d.unpricedLoadsAllTime ? d.unpricedLoadsAllTime + ' loads unpriced (no rate con)' : '') +
+    cf6Tile('Received', d.receivedCents || 0, 'pos', d.otherIncomeCents ? 'incl. broker/other ' + fmtMoney(d.otherIncomeCents) : '') +
     cf6Tile('Paid out', d.outCents || 0, 'neg') +
-    cf6Tile('Net cash', d.netCents || 0, (d.netCents || 0) >= 0 ? 'pos' : 'neg', 'Profit booked−out ' + fmtMoney(d.operatingProfitCents != null ? d.operatingProfitCents : (d.bookedCents || 0) - (d.outCents || 0)));
+    cf6Tile('Net cash', d.netCents || 0, (d.netCents || 0) >= 0 ? 'pos' : 'neg', 'Profit booked+other−out ' + fmtMoney(d.operatingProfitCents != null ? d.operatingProfitCents : (d.bookedCents || 0) + (d.otherIncomeCents || 0) - (d.outCents || 0)));
   const cf6ExpTilesAll = [...(totals.outGroups || [])].sort((a, b) => b.amountCents - a.amountCents).map((g) => cf6Tile(g.category + (g.fixed ? ' · fixed' : ''), g.amountCents, 'neg', cf6Share(g.amountCents, d.outCents || 0))).join('');
   const cf6IncTilesAll = [...(totals.inGroups || [])].sort((a, b) => b.amountCents - a.amountCents).map((g) => cf6Tile(g.category, g.amountCents, 'pos')).join('');
   main.innerHTML = '<div class="rc-head"><h1>Cash Flow</h1><span>' +
@@ -4525,11 +4525,11 @@ async function viewCashflow(main) {
     '<div class="cf6-sect">Expenses by category — ' + esc(monthName) + '</div><div class="cf6-wall">' + cf6ExpTiles + '</div>' +
     '<div class="cf6-sect">Income by category — ' + esc(monthName) + '</div><div class="cf6-wall">' + cf6IncTiles + '</div>' +
     '<div class="cf6-sect">Trucks — ' + esc(monthName) + '</div>' +
-    '<section class="cf6-panel"><table class="cf6-table"><tr><th>Truck</th><th class="n">Loads</th><th class="n">Revenue</th><th class="n">Fuel (receipts + Relay)</th><th class="n">Pay (mi × $0.65)</th><th class="n">Maint.</th><th class="n">Other</th><th class="n">Profit</th><th class="n">Margin</th></tr>' + cf6TruckRows + '</table>' +
+    '<section class="cf6-panel"><table class="cf6-table"><tr><th>Truck</th><th class="n">Loads</th><th class="n">Revenue</th><th class="n">Fuel (Relay)</th><th class="n">Pay (mi × $0.65)</th><th class="n">Maint.</th><th class="n">Other</th><th class="n">Profit</th><th class="n">Margin</th></tr>' + cf6TruckRows + '</table>' +
     '<div class="form-actions"><button class="btn-ghost btn-sm" id="cfDlMonthly">⬇ Download ' + esc(monthName) + ' report (CSV)</button> <button class="btn-ghost btn-sm" id="cfDlTrucks">⬇ Download per-truck ' + esc(monthName) + ' report (CSV)</button></div></section>' +
     '<div class="cf6-sect">Trucks — Weekly</div>' +
     '<div class="cf6-monthbar"><button class="btn-ghost btn-sm" id="cfWeekPrev">‹ Prev week</button><strong>' + esc(cfWeekLabel) + '</strong><button class="btn-ghost btn-sm" id="cfWeekNext">Next week ›</button></div>' +
-    '<section class="cf6-panel"><table class="cf6-table"><tr><th>Truck</th><th class="n">Loads</th><th class="n">Revenue</th><th class="n">Fuel (receipts + Relay)</th><th class="n">Pay (mi × $0.65)</th><th class="n">Maint.</th><th class="n">Other</th><th class="n">Profit</th><th class="n">Margin</th></tr>' + cf6TruckWeekRows + '</table>' +
+    '<section class="cf6-panel"><table class="cf6-table"><tr><th>Truck</th><th class="n">Loads</th><th class="n">Revenue</th><th class="n">Fuel (Relay)</th><th class="n">Pay (mi × $0.65)</th><th class="n">Maint.</th><th class="n">Other</th><th class="n">Profit</th><th class="n">Margin</th></tr>' + cf6TruckWeekRows + '</table>' +
     '<div class="form-actions"><button class="btn-ghost btn-sm" id="cfDlTrucksWeekly">⬇ Download per-truck ' + esc(cfWeekLabel) + ' report (CSV)</button></div></section>' +
     '<section class="card hidden" id="cfOutlookCard"><h3>Import from Outlook</h3>' +
     (outlook.connected
@@ -4570,7 +4570,7 @@ async function viewCashflow(main) {
     (bankPending.length ? bankPending.map(bankRow).join('') : '<p class="empty">Nothing waiting — every bank transaction is handled.</p>') +
     '<h2 class="cf-h2">Entries</h2>' +
     (entries.length ? entries.map(entryRow).join('') : '<p class="empty">No entries yet — import from Outlook or add the first one.</p>') +
-    '<p class="small muted">Monthly profit is booked rate-con revenue for loads picked up that month minus that month\'s money out; cash received (factoring) is shown separately because it lags the work. Company books run on the Pilot weekly bill for fuel. In the trucks table, fuel is the driver\'s uploaded receipts plus Relay, and driver pay is miles × $0.65. Approved driver advances are counted automatically in the company books.</p>';
+    '<p class="small muted">Monthly profit is booked rate-con revenue for loads picked up that month minus that month\'s money out; cash received (factoring) is shown separately because it lags the work. Company books run on the Pilot weekly bill for fuel. In the trucks tables, fuel is Relay for that driver (Relay is the Pilot fuel — same purchases as the Pilot bill/receipts, counted once; never add the two views), and driver pay is miles × $0.65. Non-fuel receipts (tolls/wash) sit in Other. Approved driver advances are counted automatically in the company books.</p>';
   const addCard = main.querySelector('#cfAddCard');
   const outlookCard = main.querySelector('#cfOutlookCard');
   const form = main.querySelector('#cfEntryForm');
