@@ -3523,6 +3523,14 @@ function bookedMonthCents(monthParam) {
   ).get(r.start, r.end).s;
 }
 
+// Loan principal repayment is cash out but NOT an operating expense
+// (owner, 2026-12-22: $14,500 Zelle to Arsh in December was repayment
+// of money borrowed to buy truck 1302, passed back via Arsh — not
+// driver pay). It stays visible as cash out / in cash net, but is
+// excluded from monthly and all-time operating profit.
+const LOAN_REPAYMENT_CATEGORY = 'Loan repayment';
+const isLoanRepayment = (e) => e.direction === 'out' && e.category === LOAN_REPAYMENT_CATEGORY;
+
 // The same money must never enter the books twice from two sources:
 // an OTR schedule imported from Outlook AND the bank BOLT deposit,
 // a Pilot weekly invoice from Outlook AND the bank Pilot debit, a
@@ -3630,7 +3638,7 @@ function truckRangeFor(range, entries, deadheadByDriver) {
     const driverPayCents = Math.round((periodLoadMiles + periodDeadheadMiles) * DRIVER_PAY_PER_MILE_CENTS);
     const maintCents = truckCostCents(entries, t.id, loadIds, entryRange, ['Maintenance', 'Repairs'], null)
       + trips.reduce((s, x) => s + (x.receiptMaintCents || 0), 0);
-    const knownM = new Set(['Driver pay', 'Maintenance', 'Repairs']);
+    const knownM = new Set(['Driver pay', 'Maintenance', 'Repairs', LOAN_REPAYMENT_CATEGORY]);
     const otherCents = truckCostCents(entries, t.id, loadIds, entryRange, null, (c) => knownM.has(c) || c.startsWith('Fuel'))
       + trips.reduce((s, x) => s + (x.receiptOtherCents || 0), 0);
     const costs = fuelCents + driverPayCents + maintCents + otherCents;
@@ -3722,7 +3730,8 @@ admin.get('/cashflow', async (req, res) => {
     return [...m.entries()].map(([category, amountCents]) => ({ category, amountCents })).sort((a, b) => b.amountCents - a.amountCents);
   };
   const monthIn = groupBy(agg.all.filter((e) => e.direction === 'in' && inMonth(e)));
-  let monthOut = groupBy(agg.all.filter((e) => e.direction === 'out' && inMonth(e)));
+  const monthLoanCents = agg.all.filter((e) => isLoanRepayment(e) && inMonth(e)).reduce((s, e) => s + e.amountCents, 0);
+  let monthOut = groupBy(agg.all.filter((e) => e.direction === 'out' && !isLoanRepayment(e) && inMonth(e)));
   for (const f of fixed) if (fixedMonthsThrough(f, monthParam) > 0) monthOut.push({ category: f.category, amountCents: f.amountCents, fixed: true });
   // One box per category (owner, 2026-11-17): fixed payments merge
   // into their category group instead of showing as separate tiles —
@@ -3777,7 +3786,7 @@ admin.get('/cashflow', async (req, res) => {
     // silently dropped older entries when summed from the capped list.
     const maintCents = truckCostCents(agg.entries, t.id, loadIds, null, ['Maintenance', 'Repairs'], null)
       + trips.reduce((s, x) => s + (x.receiptMaintCents || 0), 0);
-    const known = new Set(['Driver pay', 'Maintenance', 'Repairs']);
+    const known = new Set(['Driver pay', 'Maintenance', 'Repairs', LOAN_REPAYMENT_CATEGORY]);
     const otherCents = truckCostCents(agg.entries, t.id, loadIds, null, null, (c) => known.has(c) || c.startsWith('Fuel'))
       + trips.reduce((s, x) => s + (x.receiptOtherCents || 0), 0);
     const costs = fuelCents + driverPayCents + maintCents + otherCents;
@@ -3818,17 +3827,18 @@ admin.get('/cashflow', async (req, res) => {
   // "booked - out" alone showed -$64k while net cash was positive
   // (owner, 2026-12-22). Factoring received is the cash form of
   // booked revenue, so other income = received - factoring.
+  const loanRepaymentCents = agg.all.filter(isLoanRepayment).reduce((s, e) => s + e.amountCents, 0);
   const factoringReceivedCents = agg.entries.filter((e) => e.direction === 'in' && e.category === 'Factoring payment').reduce((s, e) => s + e.amountCents, 0);
   const otherIncomeCents = receivedCents - factoringReceivedCents;
   const unpricedLoadsAllTime = db.prepare(`SELECT COUNT(*) AS n FROM loads l ${RC_RATE_JOIN} WHERE l.status != 'cancelled' AND rc.id IS NULL`).get().n;
   res.json({
     bookedCents: rcTotal, receivedCents, outCents: outCentsTotal, netCents: receivedCents - outCentsTotal,
-    operatingProfitCents: rcTotal + otherIncomeCents - outCentsTotal,
+    operatingProfitCents: rcTotal + otherIncomeCents - (outCentsTotal - loanRepaymentCents), loanRepaymentCents,
     factoringReceivedCents, otherIncomeCents, unpricedLoadsAllTime, weekly, bankBalance,
     entries: all.slice(0, 60), fixed,
     bankPending: db.prepare("SELECT * FROM bank_transactions WHERE status = 'pending' ORDER BY date DESC, id DESC LIMIT 40").all()
       .map((t) => ({ id: t.id, date: t.date, name: t.name, amountCents: t.amountCents, direction: t.direction })),
-    month: { key: monthParam, inGroups: monthIn, outGroups: monthOut, inTotalCents: monthInTotal, outTotalCents: monthOutTotal, bookedCents: monthBookedCents, profitCents: monthBookedCents - monthOutTotal, cashProfitCents: monthInTotal - monthOutTotal },
+    month: { key: monthParam, inGroups: monthIn, outGroups: monthOut, inTotalCents: monthInTotal, outTotalCents: monthOutTotal, loanRepaymentCents: monthLoanCents, cashOutTotalCents: monthOutTotal + monthLoanCents, bookedCents: monthBookedCents, profitCents: monthBookedCents - monthOutTotal, cashProfitCents: monthInTotal - monthOutTotal - monthLoanCents },
     trucks: trucksOut, loads, totals, truckMonthly: tm.trucks, monthFuelTotalCents: tm.monthFuelTotalCents,
     week: { start: week.start, end: week.end }, truckWeekly: tw.trucks, weekFuelTotalCents: tw.fuelTotalCents,
   });
@@ -3871,12 +3881,15 @@ admin.get('/cashflow/report.csv', async (req, res) => {
     L.push([q('Booked (rate cons)'), q(money(rcTotal))].join(','));
     L.push(['Other income (broker/other, not in booked)', money(otherIn)].map(q).join(','));
     L.push(['Unpriced loads (no rate con, not in booked)', String(unpricedN)].map(q).join(','));
-    L.push([q('Profit (booked + other income - out)'), q(money(rcTotal + otherIn - outT))].join(','));
+    const loanT = all.filter(isLoanRepayment).reduce((s, e) => s + e.amountCents, 0);
+    if (loanT) L.push(['Loan repayment (principal, cash out, not in profit)', money(loanT)].map(q).join(','));
+    L.push([q('Profit (booked + other income - operating out)'), q(money(rcTotal + otherIn - (outT - loanT)))].join(','));
     L.push([q('Cash net (received - out)'), q(money(inT - outT))].join(','));
   } else if (section === 'monthly') {
     const inMonth = (e) => (e.date || '').startsWith(monthParam);
     const mIn = cashGroupBy(all.filter((e) => e.direction === 'in' && inMonth(e)));
-    const mOutRaw = cashGroupBy(all.filter((e) => e.direction === 'out' && inMonth(e)));
+    const loanM = all.filter((e) => isLoanRepayment(e) && inMonth(e)).reduce((s, e) => s + e.amountCents, 0);
+    const mOutRaw = cashGroupBy(all.filter((e) => e.direction === 'out' && !isLoanRepayment(e) && inMonth(e)));
     for (const f of fixed) if (fixedMonthsThrough(f, monthParam) > 0) mOutRaw.push({ category: f.category, amountCents: f.amountCents, fixed: true });
     const mOutMap = new Map();
     for (const g of mOutRaw) {
@@ -3900,8 +3913,9 @@ admin.get('/cashflow/report.csv', async (req, res) => {
     L.push(['Total out', money(outT)].map(q).join(','));
     const bookedM = bookedMonthCents(monthParam);
     L.push(['Booked revenue (rate cons, pickup month)', money(bookedM)].map(q).join(','));
-    L.push(['PROFIT (booked revenue - money out)', money(bookedM - outT)].map(q).join(','));
-    L.push(['Cash net (money in received - money out)', money(inT - outT)].map(q).join(','));
+    if (loanM) L.push(['Loan repayment (principal, cash out, not in profit)', money(loanM)].map(q).join(','));
+    L.push(['PROFIT (booked revenue - operating money out)', money(bookedM - outT)].map(q).join(','));
+    L.push(['Cash net (money in received - all money out incl. loan repayment)', money(inT - outT - loanM)].map(q).join(','));
   } else {
     const weeklySection = section === 'trucks-weekly';
     const tm = weeklySection
@@ -4273,7 +4287,11 @@ function builtinBankCategory(name, direction, amountCents) {
   // they are fixed monthly payments (see autoCategorizeTx, which marks
   // their bank debits ignored so they never double-count).
   if (s.includes('USPREMIUMFINANCE') || s.includes('PREMIUM FINANCE')) return 'Insurance';
-  if (s.includes('ZELLE') && (s.includes('AKASHDEEP') || s.includes('ARSH'))) return 'Driver pay';
+  // Zelle to Arsh is deliberately NOT auto Driver pay (owner,
+  // 2026-12-22): December's $14,500 was truck-1302 loan repayment
+  // passed back via Arsh. It stays pending for a manual pick, and
+  // that pick is learned. Zelle to Akashdeep remains driver pay.
+  if (s.includes('ZELLE') && s.includes('AKASHDEEP')) return 'Driver pay';
   if (s.includes('WIRE TRANSFER FEE') || s.includes('SERVICE CHARGE') || s.includes('MONTHLY FEE') || s.includes('RINGCENTRAL')) return 'Office expenses';
   return null;
 }
@@ -13812,6 +13830,40 @@ function refileRepairsReceipt20261201() {
   }
 }
 
+// One-off (owner, 2026-12-22): the December Zelle payments to Arsh
+// (Dec 1 $1,500; Dec 14 $9,000 + $4,000) are NOT driver pay — they
+// repay money borrowed to buy truck 1302, given back via Arsh.
+// Recategorize exactly those bank entries to Loan repayment
+// (principal: cash out, excluded from operating profit) and clear
+// any learned bank rule that would auto-file Zelle-to-Arsh as
+// Driver pay again. Idempotent: after the move nothing matches.
+function recategorizeArshLoanRepayment20261222() {
+  try {
+    db.prepare('CREATE TABLE IF NOT EXISTS one_off_jobs (name TEXT PRIMARY KEY, doneAt TEXT)').run();
+    if (db.prepare('SELECT name FROM one_off_jobs WHERE name = ?').get('arsh-loan-repayment-2026-12-22')) return;
+    const rows = db.prepare(
+      `SELECT id, date, amountCents, note FROM cash_entries
+       WHERE direction = 'out' AND category = 'Driver pay' AND source = 'bank'
+         AND UPPER(COALESCE(note, '')) LIKE '%ZELLE%' AND UPPER(COALESCE(note, '')) LIKE '%ARSH%'
+         AND ((date = '2026-12-01' AND amountCents = 150000)
+           OR (date = '2026-12-14' AND amountCents IN (900000, 400000)))`,
+    ).all();
+    for (const r of rows) {
+      db.prepare('UPDATE cash_entries SET category = ?, note = ? WHERE id = ?')
+        .run(LOAN_REPAYMENT_CATEGORY, String(r.note || '') + ' — loan repayment (truck 1302 debt via Arsh; owner 2026-12-22)', r.id);
+      console.log(`[LOAN-FIX] entry ${r.id} ${r.date} $${(r.amountCents / 100).toFixed(2)} Driver pay -> Loan repayment`);
+    }
+    try {
+      const cleared = db.prepare("DELETE FROM bank_rules WHERE direction = 'out' AND category = 'Driver pay' AND UPPER(pattern) LIKE '%ARSH%'").run();
+      if (cleared.changes) console.log(`[LOAN-FIX] cleared ${cleared.changes} learned Zelle-Arsh Driver pay bank rule(s)`);
+    } catch { /* bank_rules may not exist yet */ }
+    console.log(`[LOAN-FIX] recategorized ${rows.length} Arsh Zelle entries to Loan repayment`);
+    db.prepare('INSERT INTO one_off_jobs (name, doneAt) VALUES (?, ?)').run('arsh-loan-repayment-2026-12-22', now());
+  } catch (e) {
+    console.error('[LOAN-FIX] failed', e);
+  }
+}
+
 app.use((_req, res) => err(res, 404, 'Not found'));
 
 app.use((e, _req, res, _next) => {
@@ -13828,6 +13880,7 @@ app.listen(PORT, () => {
   void backfillRcLoadDetails();
   repairImportedLoadData();
   refileRepairsReceipt20261201();
+  recategorizeArshLoanRepayment20261222();
   // Relay fuel-transaction sync: once on boot, then every 30 minutes.
   // A quiet no-op unless RELAY_API_KEY is set in the environment.
   void syncRelayTransactions();
