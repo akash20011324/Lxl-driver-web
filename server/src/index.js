@@ -3600,9 +3600,8 @@ function weekRange(weekParam) {
 // Per-truck profit for one range: a pickup-date month, or the
 // Mon-Mon delivery-date week (owner, 2026-12-22: weekly spot like
 // the monthly, 2-3 loads a week, Monday delivery closes the week).
-// Fuel follows the range's load set (owner, 2026-12-22: receipts
-// are uploaded on each load, so weekly fuel is the receipts on the
-// week's 2-3 loads) + unattached receipts dated in the range.
+// Weekly fuel = fuel receipts on the week's loads (owner,
+// 2026-12-22); monthly fuel = Relay. See fuelSource below.
 // Pay/maint/other follow the range's load set; truck-tagged entries
 // use the Tue-Mon entry window for weeks.
 function truckRangeFor(range, entries, deadheadByDriver) {
@@ -3619,14 +3618,25 @@ function truckRangeFor(range, entries, deadheadByDriver) {
     // NO Relay at all (pre-Relay months) falls back to fuel-category
     // receipts on the period's loads. Never receipts + Relay.
     const relay = relayFuelTotal(t.driverId, entryRange);
-    const fuelSource = relay.count > 0 ? 'relay' : 'receipts';
+    // WEEKLY fuel is different by owner's definition (2026-12-22,
+    // repeated): the fuel receipts uploaded ON the week's loads
+    // (Mon-Mon by delivery) — "look at the receipts that I uploaded
+    // in these three loads... look at the documents the fuel
+    // receipts". Relay-by-transaction-date read $596.80/$680.84 for
+    // Dec 21-28 while the loads' own fuel receipts were way more,
+    // because fuel for a load is bought before its delivery week
+    // closes. Monthly stays Relay (accepted Dec 22); weekly sums
+    // each trip's actual fuel receipts (+ load-tagged Fuel entries
+    // deduped against documents), no allocation, no unattached.
+    const weekly = range.by === 'delivery';
+    const fuelSource = weekly ? 'weekly-receipts' : (relay.count > 0 ? 'relay' : 'receipts');
     const trips = t.driverId ? truckTripsFor(t.driverId, range, fuelSource) : [];
     const loadIds = new Set(trips.map((x) => x.loadId));
     const revenueCents = trips.reduce((s, x) => s + x.rateCents, 0);
     const relayCents = relay.cents;
     const fuelCents = fuelSource === 'relay' ? relayCents : trips.reduce((s, x) => s + x.fuelCents, 0);
     if (fuelSource === 'relay') allocateFuelToTrips(trips, fuelCents);
-    const missingReceiptAmounts = missingReceiptAmountCount(t.driverId, loadIds, entryRange);
+    const missingReceiptAmounts = missingReceiptAmountCount(t.driverId, loadIds, weekly ? null : entryRange, weekly);
     // Driver pay is for ALL the loads the driver did in the period
     // (owner, 2026-11-17) — not only the ones with a rate con — so it
     // is summed over every load on the loads table for the period.
@@ -3922,8 +3932,10 @@ admin.get('/cashflow/report.csv', async (req, res) => {
       ? (() => { const r = truckRangeFor(week, entries, deadheadMonthMap); return { trucks: r.trucks }; })()
       : truckMonthlyFor(monthParam, entries, advanceRows, deadheadMonthMap);
     L.push(q('LXL Cash Flow — Per-truck — ' + (weeklySection ? 'week of ' + week.start + ' to ' + week.end + ' (Mon-Mon, by delivery)' : monthParam)));
-    L.push(q('Fuel note: per-truck fuel is Relay fuel for the driver in the period (Relay is the Pilot fuel; receipts/Pilot bill are the same purchases, counted once) — fuel-category receipts only in periods with no Relay. Company Cash Flow fuel is the Pilot weekly bill; never add the two views. Non-fuel receipts (tolls/wash/other) are in Other, repairs receipts in Maintenance. Revenue is booked rate-con revenue for loads ' + (weeklySection ? 'delivered Tue through the following Mon (Monday delivery closes the week)' : 'picked up in the month') + ', active loads included.'));
-    L.push(['Truck', 'Loads', 'Revenue', 'Fuel (Relay)', 'Driver pay', 'Maintenance and repairs', 'Other', 'Profit', 'Margin'].map(q).join(','));
+    L.push(q(weeklySection
+      ? 'Fuel note: weekly fuel is the fuel receipts uploaded on the week\'s loads (plus load-tagged Fuel entries deduped against those receipts); blank-amount receipts count $0. Non-fuel receipts (tolls/wash/other) are in Other, repairs receipts in Maintenance. Revenue is booked rate-con revenue for loads delivered Tue through the following Mon (Monday delivery closes the week), active loads included.'
+      : 'Fuel note: per-truck fuel is Relay fuel for the driver in the period (Relay is the Pilot fuel; receipts/Pilot bill are the same purchases, counted once) — fuel-category receipts only in periods with no Relay. Company Cash Flow fuel is the Pilot weekly bill; never add the two views. Non-fuel receipts (tolls/wash/other) are in Other, repairs receipts in Maintenance. Revenue is booked rate-con revenue for loads picked up in the month, active loads included.'));
+    L.push(['Truck', 'Loads', 'Revenue', weeklySection ? 'Fuel (receipts on loads)' : 'Fuel (Relay)', 'Driver pay', 'Maintenance and repairs', 'Other', 'Profit', 'Margin'].map(q).join(','));
     for (const t of tm.trucks) L.push(['Truck ' + t.unitNumber, t.loadsInPeriod != null ? t.loadsInPeriod : t.loadsInMonth, money(t.revenueCents), money(t.fuelCents), money(t.driverPayCents), money(t.maintCents), money(t.otherCents), money(t.profitCents), t.revenueCents ? Math.round((t.profitCents / t.revenueCents) * 100) + '%' : ''].map(q).join(','));
     L.push('');
     L.push(q('Trips'));
@@ -6158,7 +6170,7 @@ function allocateFuelToTrips(trips, fuelCents) {
 // Receipts on the period's loads (plus unattached in range) whose
 // amount is blank — they count $0 until OCR/manual entry fills them,
 // so surface the count instead of silently undercounting fuel.
-function missingReceiptAmountCount(driverId, loadIds, range) {
+function missingReceiptAmountCount(driverId, loadIds, range, loadsOnly) {
   if (!driverId) return 0;
   let n = 0;
   const ids = [...loadIds];
@@ -6168,6 +6180,7 @@ function missingReceiptAmountCount(driverId, loadIds, range) {
        AND (amountCents IS NULL OR amountCents <= 0) AND loadId IN (${ids.map(() => '?').join(',')})`,
     ).get(...ids).n;
   }
+  if (loadsOnly) return n;
   n += range
     ? db.prepare("SELECT COUNT(*) AS n FROM documents WHERE kind IN ('fuel_receipt', 'receipt') AND (amountCents IS NULL OR amountCents <= 0) AND loadId IS NULL AND driverId = ? AND substr(createdAt, 1, 10) >= ? AND substr(createdAt, 1, 10) <= ?").get(driverId, range.start, range.end).n
     : db.prepare("SELECT COUNT(*) AS n FROM documents WHERE kind IN ('fuel_receipt', 'receipt') AND (amountCents IS NULL OR amountCents <= 0) AND loadId IS NULL AND driverId = ?").get(driverId).n;
@@ -6219,9 +6232,37 @@ async function backfillReceiptAmounts(onlyId) {
 // load. Non-fuel receipts go to Other/Maint by chip; load-tagged
 // cash entries likewise (Fuel/Driver-pay entries excluded — fuel
 // is Relay/receipts, pay is mileage).
+// Load-tagged Fuel cash entries for one load, deduped against the
+// load's fuel receipt documents: same load + same amount + entry
+// date within 3 days of the document upload = the same purchase
+// entered twice, count once (each document matches at most one
+// entry). Entries with no document twin still count.
+function loadFuelEntryCents(loadId) {
+  const entries = db.prepare("SELECT id, date, amountCents FROM cash_entries WHERE loadId = ? AND direction = 'out' AND category LIKE 'Fuel%' ORDER BY id").all(loadId);
+  if (!entries.length) return 0;
+  const docs = db.prepare(
+    `SELECT d.id, d.amountCents, substr(d.createdAt, 1, 10) AS day FROM documents d
+     WHERE d.loadId = ? AND d.kind IN ('fuel_receipt', 'receipt') AND ${FUEL_RECEIPT_SQL}
+       AND d.amountCents > 0 ORDER BY d.id`,
+  ).all(loadId);
+  const used = new Set();
+  let cents = 0;
+  for (const e of entries) {
+    const twin = docs.find((d) => !used.has(d.id) && d.amountCents === e.amountCents
+      && Math.abs((Date.parse(e.date) - Date.parse(d.day)) / 86400000) <= 3);
+    if (twin) { used.add(twin.id); continue; }
+    cents += e.amountCents;
+  }
+  return cents;
+}
+
 function tripProfitParts(trip, fuelSource) {
   const receipts = loadReceiptParts(trip.loadId);
-  const fuelCents = fuelSource === 'relay' ? 0 : receipts.fuelCents;
+  // Weekly: actual fuel receipts on this load + deduped load-tagged
+  // Fuel entries. Monthly Relay: 0 here, allocated by miles later.
+  // No-Relay monthly fallback: fuel receipts only.
+  const fuelCents = fuelSource === 'relay' ? 0
+    : receipts.fuelCents + (fuelSource === 'weekly-receipts' ? loadFuelEntryCents(trip.loadId) : 0);
   const driverPayCents = typeof trip.miles === 'number' && trip.miles > 0 ? Math.round(trip.miles * DRIVER_PAY_PER_MILE_CENTS) : 0;
   const entryOther = db.prepare("SELECT COALESCE(SUM(amountCents), 0) AS s FROM cash_entries WHERE loadId = ? AND direction = 'out' AND category NOT LIKE 'Fuel%' AND category NOT IN ('Driver pay', 'Maintenance', 'Repairs')").get(trip.loadId).s;
   const entryMaint = db.prepare("SELECT COALESCE(SUM(amountCents), 0) AS s FROM cash_entries WHERE loadId = ? AND direction = 'out' AND category IN ('Maintenance', 'Repairs')").get(trip.loadId).s;

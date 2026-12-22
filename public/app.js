@@ -4530,7 +4530,7 @@ async function viewCashflow(main) {
     '<div class="form-actions"><button class="btn-ghost btn-sm" id="cfDlMonthly">⬇ Download ' + esc(monthName) + ' report (CSV)</button> <button class="btn-ghost btn-sm" id="cfDlTrucks">⬇ Download per-truck ' + esc(monthName) + ' report (CSV)</button></div></section>' +
     '<div class="cf6-sect">Trucks — Weekly</div>' +
     '<div class="cf6-monthbar"><button class="btn-ghost btn-sm" id="cfWeekPrev">‹ Prev week</button><strong>' + esc(cfWeekLabel) + '</strong><button class="btn-ghost btn-sm" id="cfWeekNext">Next week ›</button></div>' +
-    '<section class="cf6-panel"><table class="cf6-table"><tr><th>Truck</th><th class="n">Loads</th><th class="n">Revenue</th><th class="n">Fuel (Relay)</th><th class="n">Pay (mi × $0.65)</th><th class="n">Maint.</th><th class="n">Other</th><th class="n">Profit</th><th class="n">Margin</th></tr>' + cf6TruckWeekRows + '</table>' +
+    '<section class="cf6-panel"><table class="cf6-table"><tr><th>Truck</th><th class="n">Loads</th><th class="n">Revenue</th><th class="n">Fuel (receipts on loads)</th><th class="n">Pay (mi × $0.65)</th><th class="n">Maint.</th><th class="n">Other</th><th class="n">Profit</th><th class="n">Margin</th></tr>' + cf6TruckWeekRows + '</table>' +
     '<div class="form-actions"><button class="btn-ghost btn-sm" id="cfDlTrucksWeekly">⬇ Download per-truck ' + esc(cfWeekLabel) + ' report (CSV)</button></div></section>' +
     '<section class="card hidden" id="cfOutlookCard"><h3>Import from Outlook</h3>' +
     (outlook.connected
@@ -4571,7 +4571,7 @@ async function viewCashflow(main) {
     (bankPending.length ? bankPending.map(bankRow).join('') : '<p class="empty">Nothing waiting — every bank transaction is handled.</p>') +
     '<h2 class="cf-h2">Entries</h2>' +
     (entries.length ? entries.map(entryRow).join('') : '<p class="empty">No entries yet — import from Outlook or add the first one.</p>') +
-    '<p class="small muted">Monthly profit is booked rate-con revenue for loads picked up that month minus that month\'s money out; cash received (factoring) is shown separately because it lags the work. Company books run on the Pilot weekly bill for fuel. In the trucks tables, fuel is Relay for that driver (Relay is the Pilot fuel — same purchases as the Pilot bill/receipts, counted once; never add the two views), and driver pay is miles × $0.65. Non-fuel receipts (tolls/wash) sit in Other. Approved driver advances are counted automatically in the company books.</p>';
+    '<p class="small muted">Monthly profit is booked rate-con revenue for loads picked up that month minus that month\'s money out; cash received (factoring) is shown separately because it lags the work. Company books run on the Pilot weekly bill for fuel. In the monthly trucks table, fuel is Relay for that driver (Relay is the Pilot fuel — same purchases as the Pilot bill/receipts, counted once; never add the two views); in the weekly trucks table, fuel is the fuel receipts uploaded on that week\'s loads. Driver pay is miles × $0.65. Non-fuel receipts (tolls/wash) sit in Other. Approved driver advances are counted automatically in the company books.</p>';
   const addCard = main.querySelector('#cfAddCard');
   const outlookCard = main.querySelector('#cfOutlookCard');
   const form = main.querySelector('#cfEntryForm');
