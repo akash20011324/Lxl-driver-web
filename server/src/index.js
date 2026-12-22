@@ -3882,6 +3882,243 @@ admin.get('/cashflow/report.csv', async (req, res) => {
 });
 
 
+// --- Cash Flow diagnostic (admin, READ-ONLY) ---------------------------
+// Owner, 2026-12-22: "fix all the bugs" — December 1301 revenue moved
+// $50,256.92 -> $43,125.00 between verifies, all-time Received exceeds
+// Booked by ~$71k, and December categories/fuel are unverified. This
+// endpoint only SELECTs: it names every December load with ALL its
+// rate-con rows (so a replaced/edited rate is visible), scans for
+// duplicate entries across sources, and breaks December down by
+// category+source, driver pay vs advances, Relay, and receipts.
+// Nothing here writes, deletes, or "fixes" data — cleanup decisions
+// stay with the owner once the rows are seen. Notes are redacted for
+// long digit runs so no account number rides along in a download.
+admin.get('/cashflow/diagnostic', (req, res) => {
+  const monthParam = /^\d{4}-\d{2}$/.test(req.query.month || '') ? req.query.month : '2026-12';
+  const range = monthRange(monthParam);
+  const redact = (s) => (s == null ? null : String(s).replace(/\d[\d\s-]{5,}\d/g, '[redacted]').slice(0, 240));
+  const truckByDriver = new Map(db.prepare('SELECT id, unitNumber, driverId FROM trucks').all()
+    .filter((t) => t.driverId).map((t) => [t.driverId, t.unitNumber]));
+  const driverName = new Map(db.prepare("SELECT id, name FROM users WHERE role = 'driver'").all().map((u) => [u.id, u.name]));
+
+  // 1) Month loads (cancelled included, flagged) with every RC row
+  // linked by loadId or exact reference, and which rate is selected
+  // by the same rule revenue uses (latest non-null, loadId link or
+  // unlinked reference match).
+  const monthLoads = db.prepare(
+    `SELECT l.* FROM loads l WHERE substr(l.pickupAt, 1, 10) >= ? AND substr(l.pickupAt, 1, 10) <= ?
+     ORDER BY l.pickupAt, l.id`,
+  ).all(range.start, range.end);
+  const loadsOut = monthLoads.map((l) => {
+    const rcs = db.prepare(
+      `SELECT r.*, f.originalFilename FROM rate_confirmations r LEFT JOIN files f ON f.id = r.fileId
+       WHERE r.loadId = ? OR r.reference = ? ORDER BY r.id`,
+    ).all(l.id, l.reference);
+    const eligible = rcs.filter((r) => r.rateCents != null && (r.loadId === l.id || (r.loadId == null && r.reference === l.reference)));
+    const selected = eligible.length ? eligible[eligible.length - 1] : null;
+    return {
+      loadId: l.id, reference: l.reference, status: l.status,
+      driverId: l.driverId ?? null, driverName: driverName.get(l.driverId) ?? null,
+      truckUnit: truckByDriver.get(l.driverId) ?? null,
+      pickupAt: l.pickupAt ?? null, pickupLocation: l.pickupLocation ?? null,
+      deliveryAt: l.deliveryAt ?? null, deliveryLocation: l.deliveryLocation ?? null,
+      factoringStatus: l.factoringStatus ?? null,
+      selectedRateCents: selected ? selected.rateCents : 0, selectedRcId: selected ? selected.id : null,
+      rateCons: rcs.map((r) => ({
+        id: r.id, reference: r.reference, loadId: r.loadId ?? null,
+        linkedBy: r.loadId === l.id ? 'loadId' : (r.loadId == null ? 'reference-unlinked' : 'reference-other-load'),
+        broker: r.broker ?? null, rateCents: r.rateCents ?? null,
+        pickupDate: r.pickupDate ?? null, deliveryDate: r.deliveryDate ?? null,
+        filename: r.originalFilename ?? null, hasFile: !!r.fileId, createdAt: r.createdAt ?? null,
+      })),
+    };
+  });
+  const revenueByTruck = {};
+  for (const l of loadsOut) {
+    if (l.status === 'cancelled') continue;
+    const k = l.truckUnit || 'unassigned';
+    revenueByTruck[k] = revenueByTruck[k] || { loads: 0, selectedRateCents: 0, unpricedLoads: 0 };
+    revenueByTruck[k].loads += 1;
+    revenueByTruck[k].selectedRateCents += l.selectedRateCents;
+    if (!l.selectedRcId) revenueByTruck[k].unpricedLoads += 1;
+  }
+
+  // All-time booked vs received context: unpriced loads and RC rows
+  // that never price a load both widen the Received-Booked gap.
+  const allLoads = db.prepare(
+    `SELECT l.id, l.reference, l.status, l.driverId, l.pickupAt, COALESCE(rc.rateCents, 0) AS rateCents, rc.id AS rcId
+     FROM loads l ${RC_RATE_JOIN} WHERE l.status != 'cancelled' ORDER BY l.pickupAt, l.id`,
+  ).all();
+  const unpricedAllTime = allLoads.filter((l) => !l.rcId).map((l) => ({
+    loadId: l.id, reference: l.reference, status: l.status, pickupAt: l.pickupAt ?? null,
+    driverName: driverName.get(l.driverId) ?? null, truckUnit: truckByDriver.get(l.driverId) ?? null,
+  }));
+  const rcRowsTotal = db.prepare('SELECT COUNT(*) AS n, COALESCE(SUM(rateCents), 0) AS s FROM rate_confirmations').get();
+
+  // 2) Duplicate-entry scan, all-time: exact direction+category+amount
+  // clustered within 7 days, for the categories one payment can enter
+  // twice through (Outlook vs bank vs manual). Cross-source groups
+  // are the suspected double-counts; same-source groups may be
+  // legitimate repeats (two equal truck payments a week apart).
+  const dupCats = /factoring|fuel|insurance|truck|trailer|driver pay/i;
+  const allEntries = db.prepare('SELECT * FROM cash_entries ORDER BY date, id').all();
+  const byKey = new Map();
+  for (const e of allEntries) {
+    if (!dupCats.test(e.category || '')) continue;
+    const k = [e.direction, e.category, e.amountCents].join('|');
+    if (!byKey.has(k)) byKey.set(k, []);
+    byKey.get(k).push(e);
+  }
+  const duplicateGroups = [];
+  for (const list of byKey.values()) {
+    if (list.length < 2) continue;
+    let cluster = [list[0]];
+    const flush = () => {
+      if (cluster.length < 2) return;
+      const sources = [...new Set(cluster.map((e) => e.source || 'unknown'))];
+      duplicateGroups.push({
+        direction: cluster[0].direction, category: cluster[0].category, amountCents: cluster[0].amountCents,
+        count: cluster.length, crossSource: sources.length > 1, sources,
+        suspectedExtraCents: cluster[0].amountCents * (cluster.length - 1),
+        entries: cluster.map((e) => ({
+          id: e.id, date: e.date, source: e.source ?? null, note: redact(e.note),
+          truckId: e.truckId ?? null, loadId: e.loadId ?? null, createdAt: e.createdAt ?? null,
+        })),
+      });
+    };
+    for (let i = 1; i < list.length; i++) {
+      const gapDays = Math.abs(Date.parse(list[i].date) - Date.parse(list[i - 1].date)) / 86400000;
+      if (gapDays <= 7) cluster.push(list[i]);
+      else { flush(); cluster = [list[i]]; }
+    }
+    flush();
+  }
+  duplicateGroups.sort((a, b) => (b.crossSource - a.crossSource) || (b.suspectedExtraCents - a.suspectedExtraCents));
+
+  // 3) Month entries by direction+category+source, fixed payments
+  // counted for the month, and driver pay vs advances.
+  const monthEntries = allEntries.filter((e) => (e.date || '').startsWith(monthParam));
+  const groupTotals = (list) => {
+    const m = new Map();
+    for (const e of list) {
+      const k = [e.direction, e.category, e.source || 'unknown'].join('|');
+      const cur = m.get(k) || { direction: e.direction, category: e.category, source: e.source || 'unknown', count: 0, amountCents: 0 };
+      cur.count += 1; cur.amountCents += e.amountCents; m.set(k, cur);
+    }
+    return [...m.values()].sort((a, b) => b.amountCents - a.amountCents);
+  };
+  const fixedMonth = db.prepare('SELECT * FROM fixed_payments WHERE active = 1').all()
+    .filter((f) => fixedMonthsThrough(f, monthParam) > 0)
+    .map((f) => ({ id: f.id, category: f.category, amountCents: f.amountCents, note: redact(f.note), createdAt: f.createdAt ?? null }));
+  const advancesIn = (pred) => db.prepare(
+    `SELECT r.id, r.amountCents, r.decidedAt, r.driverId, u.name AS driverName FROM requests r
+     LEFT JOIN users u ON u.id = r.driverId
+     WHERE r.type = 'advance' AND r.status = 'approved' AND r.amountCents IS NOT NULL ORDER BY r.decidedAt`,
+  ).all().filter(pred);
+  const advanceSummary = (rows) => ({
+    count: rows.length, totalCents: rows.reduce((s, a) => s + a.amountCents, 0),
+    byDriver: [...rows.reduce((m, a) => {
+      const k = a.driverName || ('driver ' + a.driverId);
+      const cur = m.get(k) || { driverName: k, count: 0, totalCents: 0 };
+      cur.count += 1; cur.totalCents += a.amountCents; m.set(k, cur); return m;
+    }, new Map()).values()],
+    rows: rows.map((a) => ({ id: a.id, date: String(a.decidedAt || '').slice(0, 10), driverName: a.driverName ?? null, amountCents: a.amountCents })),
+  });
+  const driverPayMonth = monthEntries.filter((e) => e.direction === 'out' && /driver pay/i.test(e.category || ''));
+
+  // 4) Relay + receipts for the month. Relay totals are gross
+  // (total_paid) and fuel-only (minus cash advance); unmatchedRelay
+  // is what Trucks fuel adds after receipt dedupe.
+  let relayMonth = [];
+  try {
+    relayMonth = db.prepare(
+      `SELECT driver_id, driver_name, truck_number, COUNT(*) AS n,
+              COALESCE(SUM(total_paid), 0) AS paid, COALESCE(SUM(cash_advance), 0) AS adv
+       FROM relay_transactions WHERE substr(created_at, 1, 10) >= ? AND substr(created_at, 1, 10) <= ?
+       GROUP BY driver_id, driver_name, truck_number ORDER BY paid DESC`,
+    ).all(range.start, range.end).map((r) => ({
+      driverId: r.driver_id ?? null, driverName: r.driver_name ?? driverName.get(r.driver_id) ?? null,
+      truckNumber: r.truck_number ?? null, truckUnit: truckByDriver.get(r.driver_id) ?? null,
+      transactions: r.n, totalPaidCents: Math.round(r.paid * 100),
+      cashAdvanceCents: Math.round((r.adv || 0) * 100),
+      fuelCents: Math.round((r.paid - (r.adv || 0)) * 100),
+      unmatchedRelayCents: r.driver_id ? relayFuelCents(r.driver_id, range) : null,
+    }));
+  } catch { relayMonth = []; }
+  const receiptDocs = db.prepare(
+    `SELECT d.id, d.kind, d.category, d.label, d.amountCents, d.loadId, d.driverId, d.createdAt,
+            l.reference AS loadReference, l.pickupAt AS loadPickupAt, l.driverId AS loadDriverId
+     FROM documents d LEFT JOIN loads l ON l.id = d.loadId
+     WHERE d.kind IN ('fuel_receipt', 'receipt') ORDER BY d.createdAt, d.id`,
+  ).all();
+  const receiptSummary = (docs) => ({
+    count: docs.length,
+    withAmount: docs.filter((d) => d.amountCents > 0).length,
+    blankAmount: docs.filter((d) => !(d.amountCents > 0)).length,
+    totalCents: docs.reduce((s, d) => s + (d.amountCents > 0 ? d.amountCents : 0), 0),
+  });
+  const receiptsByTruck = {};
+  for (const d of receiptDocs) {
+    const onMonthLoad = d.loadPickupAt && String(d.loadPickupAt).slice(0, 10) >= range.start && String(d.loadPickupAt).slice(0, 10) <= range.end;
+    const uploadedMonth = String(d.createdAt || '').slice(0, 10) >= range.start && String(d.createdAt || '').slice(0, 10) <= range.end;
+    if (!onMonthLoad && !uploadedMonth) continue;
+    const unit = truckByDriver.get(d.loadDriverId || d.driverId) || 'unassigned';
+    receiptsByTruck[unit] = receiptsByTruck[unit] || { onMonthLoads: [], uploadedInMonth: [], unattachedInMonth: [] };
+    if (onMonthLoad) receiptsByTruck[unit].onMonthLoads.push(d);
+    if (uploadedMonth) receiptsByTruck[unit].uploadedInMonth.push(d);
+    if (uploadedMonth && !d.loadId) receiptsByTruck[unit].unattachedInMonth.push(d);
+  }
+  for (const k of Object.keys(receiptsByTruck)) {
+    const g = receiptsByTruck[k];
+    receiptsByTruck[k] = {
+      onMonthLoads: receiptSummary(g.onMonthLoads),
+      uploadedInMonth: receiptSummary(g.uploadedInMonth),
+      unattachedInMonth: receiptSummary(g.unattachedInMonth),
+      blankReceipts: [...new Map([...g.onMonthLoads, ...g.uploadedInMonth].filter((d) => !(d.amountCents > 0)).map((d) => [d.id, d])).values()]
+        .map((d) => ({ id: d.id, kind: d.kind, category: d.category ?? null, label: redact(d.label), loadReference: d.loadReference ?? null, driverName: driverName.get(d.driverId) ?? null, createdAt: d.createdAt ?? null })),
+    };
+  }
+
+  const receivedCents = allEntries.filter((e) => e.direction === 'in').reduce((s, e) => s + e.amountCents, 0);
+  const bookedCents = bookedRateCents();
+  res.setHeader('Content-Disposition', 'attachment; filename="lxl-cashflow-diagnostic-' + monthParam + '.json"');
+  res.json({
+    readOnly: true, generatedAt: now(), month: monthParam,
+    summary: {
+      bookedAllTimeCents: bookedCents, receivedAllTimeCents: receivedCents,
+      receivedMinusBookedCents: receivedCents - bookedCents,
+      bookedMonthCents: bookedMonthCents(monthParam), revenueByTruck,
+      monthMoneyInCents: monthEntries.filter((e) => e.direction === 'in').reduce((s, e) => s + e.amountCents, 0),
+      monthMoneyOutEntriesCents: monthEntries.filter((e) => e.direction === 'out').reduce((s, e) => s + e.amountCents, 0),
+      monthFixedCents: fixedMonth.reduce((s, f) => s + f.amountCents, 0),
+      rateConRows: { count: rcRowsTotal.n, sumAllRatesCents: rcRowsTotal.s },
+      unpricedLoadsAllTime: unpricedAllTime.length,
+      duplicateGroups: duplicateGroups.length,
+      crossSourceDuplicateGroups: duplicateGroups.filter((g) => g.crossSource).length,
+      crossSourceSuspectedExtraInCents: duplicateGroups.filter((g) => g.crossSource && g.direction === 'in').reduce((s, g) => s + g.suspectedExtraCents, 0),
+      crossSourceSuspectedExtraOutCents: duplicateGroups.filter((g) => g.crossSource && g.direction === 'out').reduce((s, g) => s + g.suspectedExtraCents, 0),
+    },
+    monthLoads: loadsOut,
+    unpricedLoadsAllTime: unpricedAllTime,
+    duplicateGroups,
+    monthEntriesByCategorySource: groupTotals(monthEntries),
+    allTimeMoneyInByCategorySource: groupTotals(allEntries.filter((e) => e.direction === 'in')),
+    monthEntries: monthEntries.map((e) => ({
+      id: e.id, date: e.date, direction: e.direction, category: e.category, amountCents: e.amountCents,
+      source: e.source ?? null, note: redact(e.note), truckId: e.truckId ?? null, loadId: e.loadId ?? null, createdAt: e.createdAt ?? null,
+    })),
+    fixedPaymentsMonth: fixedMonth,
+    driverPayVsAdvances: {
+      monthDriverPayEntries: { count: driverPayMonth.length, totalCents: driverPayMonth.reduce((s, e) => s + e.amountCents, 0), bySource: groupTotals(driverPayMonth) },
+      monthAdvances: advanceSummary(advancesIn((a) => String(a.decidedAt || '').startsWith(monthParam))),
+      allTimeDriverPayEntries: (() => { const l = allEntries.filter((e) => e.direction === 'out' && /driver pay/i.test(e.category || '')); return { count: l.length, totalCents: l.reduce((s, e) => s + e.amountCents, 0) }; })(),
+      allTimeAdvances: advanceSummary(advancesIn(() => true)),
+    },
+    relayMonth,
+    receiptsByTruck,
+  });
+});
+
 admin.post('/cashflow/fixed', (req, res) => {
   const { category, note } = req.body || {};
   const amountCents = cashAmountFromBody(req.body);

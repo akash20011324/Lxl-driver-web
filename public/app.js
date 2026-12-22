@@ -4339,6 +4339,25 @@ async function cfDownload(section) {
   } catch (e) { toast('Could not download the report.', 'err'); }
 }
 
+// Read-only Cash Flow diagnostic (JSON): December loads with every
+// rate-con row, duplicate-entry scan, category/source totals, Relay
+// and receipt counts. Downloads only — changes no data.
+async function cfDownloadDiagnostic() {
+  try {
+    const q = '/api/admin/cashflow/diagnostic' + (cfMonthKey ? '?month=' + cfMonthKey : '');
+    const r = await fetch(q, { headers: { Authorization: 'Bearer ' + (localStorage.getItem('lxl_token') || '') } });
+    if (!r.ok) throw new Error('download failed');
+    const blob = await r.blob();
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'lxl-cashflow-diagnostic' + (cfMonthKey ? '-' + cfMonthKey : '') + '.json';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+  } catch (e) { toast('Could not download the diagnostic.', 'err'); }
+}
+
 function cfShiftWeek(delta) {
   const base = cfWeekKey || new Date().toISOString().slice(0, 10);
   const dt = new Date(base + 'T12:00:00');
@@ -4496,6 +4515,7 @@ async function viewCashflow(main) {
   const cf6IncTilesAll = [...(totals.inGroups || [])].sort((a, b) => b.amountCents - a.amountCents).map((g) => cf6Tile(g.category, g.amountCents, 'pos')).join('');
   main.innerHTML = '<div class="rc-head"><h1>Cash Flow</h1><span>' +
     '<button class="btn-blue btn" id="cfOutlookBtn">Import from Outlook</button> ' +
+    '<button class="btn-ghost btn" id="cfDiagnosticBtn">⬇ Diagnostic (JSON)</button> ' +
     '<button class="btn-ghost btn" id="cfAddToggle">+ Add entry</button></span></div>' +
     '<div class="cf6-monthbar"><button class="btn-ghost btn-sm" id="cfMonthPrev">‹ Prev</button><strong>' + esc(monthName) + '</strong><span><input type="month" id="cfMonthInput" value="' + esc(mo.key || '') + '"> <button class="btn-ghost btn-sm" id="cfMonthGo">Show month</button></span><button class="btn-ghost btn-sm" id="cfMonthNext">Next ›</button></div>' +
     '<div class="cf6-wall">' + kpiWall + '</div>' +
@@ -4584,6 +4604,8 @@ async function viewCashflow(main) {
   if (cfDlK) cfDlK.addEventListener('click', () => cfDownload('trucks'));
   const cfDlW = main.querySelector('#cfDlTrucksWeekly');
   if (cfDlW) cfDlW.addEventListener('click', () => cfDownload('trucks-weekly'));
+  const cfDiag = main.querySelector('#cfDiagnosticBtn');
+  if (cfDiag) cfDiag.addEventListener('click', () => cfDownloadDiagnostic());
   const cfWPrev = main.querySelector('#cfWeekPrev');
   if (cfWPrev) cfWPrev.addEventListener('click', () => cfShiftWeek(-1));
   const cfWNext = main.querySelector('#cfWeekNext');
