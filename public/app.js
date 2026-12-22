@@ -4359,7 +4359,7 @@ async function viewCashflow(main) {
   document.body.classList.add('cashflow-bg'); // office desk photo + liquid glass (removed on view switch)
   ensureCashflowBgLayer();
   const [data, trucks, outlook] = await Promise.all([
-    api('/api/admin/cashflow' + (cfMonthKey ? '?month=' + cfMonthKey : '')),
+    api('/api/admin/cashflow' + ((cfMonthKey || cfWeekKey) ? '?' + [cfMonthKey ? 'month=' + cfMonthKey : '', cfWeekKey ? 'week=' + cfWeekKey : ''].filter(Boolean).join('&') : '')),
     api('/api/admin/trucks').catch(() => []),
     api('/api/admin/outlook/status').catch(() => ({ configured: false, connected: false, email: null })),
   ]);
@@ -4372,6 +4372,7 @@ async function viewCashflow(main) {
   const truckMonthStats = d.truckMonthly || [];
   const truckWeekStats = d.truckWeekly || [];
   const cfWeek = d.week || { start: '', end: '' };
+  if (cfWeek.start) cfWeekKey = cfWeek.start; // anchor Prev/Next + CSV to the Monday actually shown
   const cfWeekLabel = (() => {
     if (!cfWeek.start) return 'this week';
     const fmt = (ds, withYear) => new Date(ds + 'T12:00:00').toLocaleDateString('en-US', withYear ? { month: 'short', day: 'numeric', year: 'numeric' } : { month: 'short', day: 'numeric' });
