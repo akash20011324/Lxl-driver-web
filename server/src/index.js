@@ -3457,7 +3457,7 @@ function provisionalBankEntries() {
   try {
     ensureBankPendingColumns();
     return db.prepare("SELECT * FROM bank_transactions WHERE status = 'pending'").all()
-      .filter((tx) => !(tx.direction === 'out' && /TRANSPORT FUNDIN|METEORE|GARRETT/.test(String(tx.name || '').toUpperCase())))
+      .filter((tx) => !(tx.direction === 'out' && /TRANSPORT FUNDIN|METEORE|GARRETT/.test(String(tx.name || '').toUpperCase())) && !isDispatchFixedTx(tx))
       .map((tx) => ({
         direction: tx.direction, date: tx.date,
         category: matchBankCategory(tx) || 'Uncategorized pending',
@@ -4378,6 +4378,28 @@ function bankKeys(name) {
   return keys;
 }
 function bankKey(name) { return bankKeys(name)[0] || ''; }
+// Dispatch pay is a FIXED monthly cost (owner, 2026-12-22): two
+// dispatchers, Ali and Aisha, $600 each, paid at the START of the
+// month — $1,200/month total, counted automatically from December
+// 2026 (setupDispatchFixedPay). Bank Zelles that ARE that dispatch
+// pay must never also become cash entries. Match is deliberately
+// narrow so small non-dispatch Zelles to Aisha/Ali stay in the books:
+// dispatcher payee AND (exact $600, or a dispatch note, or the
+// December 2026 $380 partial to Aisha), December 2026 onward only —
+// earlier months keep their bank entries (no invented back-history).
+const DISPATCH_FIXED_START = '2026-12-01';
+function isDispatchFixedTx(tx) {
+  if (!tx || tx.direction !== 'out') return false;
+  if (String(tx.date || '') < DISPATCH_FIXED_START) return false;
+  const nm = String(tx.name || tx.note || '').toUpperCase();
+  const payee = /\bAISHA\b/.test(nm) || /\bALI\b/.test(nm);
+  if (!payee) return false;
+  if (tx.amountCents === 60000) return true;
+  if (nm.includes('DISPATCH')) return true;
+  if (/\bAISHA\b/.test(nm) && tx.amountCents === 38000
+    && String(tx.date || '').startsWith('2026-12')) return true;
+  return false;
+}
 function builtinBankCategory(name, direction, amountCents) {
   const s = String(name || '').toUpperCase();
   if (direction === 'in') {
@@ -4411,7 +4433,7 @@ function autoCategorizeTx(tx) {
   // totals, create the real entry only once it posts. Fixed-payment
   // debits still get ignored below so they never double-count.
   const nm0 = String(tx.name || '').toUpperCase();
-  if (tx.plaidPending && !(tx.direction === 'out' && (nm0.includes('TRANSPORT FUNDIN') || nm0.includes('METEORE') || nm0.includes('GARRETT')))) return false;
+  if (tx.plaidPending && !(tx.direction === 'out' && (nm0.includes('TRANSPORT FUNDIN') || nm0.includes('METEORE') || nm0.includes('GARRETT'))) && !isDispatchFixedTx(tx)) return false;
   // Covered by fixed monthly payments (owner, 2026-11-17): the two
   // Transport Funding truck payments (the 1302 one posts under the
   // name Meteore) and the Garrett Freight Solutions trailer rent are
@@ -4419,6 +4441,12 @@ function autoCategorizeTx(tx) {
   // become cash entries — mark them ignored instead.
   const nm = String(tx.name || '').toUpperCase();
   if (tx.direction === 'out' && (nm.includes('TRANSPORT FUNDIN') || nm.includes('METEORE') || nm.includes('GARRETT'))) {
+    db.prepare("UPDATE bank_transactions SET status = 'ignored', entryId = NULL WHERE id = ?").run(tx.id);
+    return true;
+  }
+  // Dispatch Zelle covered by the $1,200 fixed dispatch pay — ignore
+  // the bank copy so December Dispatch pay is $1,200 exactly.
+  if (isDispatchFixedTx(tx)) {
     db.prepare("UPDATE bank_transactions SET status = 'ignored', entryId = NULL WHERE id = ?").run(tx.id);
     return true;
   }
@@ -4512,6 +4540,10 @@ app.post('/api/sync/bank/categorize', (req, res) => {
     if (!d || !d.id || !d.category) continue;
     const tx = db.prepare("SELECT * FROM bank_transactions WHERE id = ? AND status = 'pending'").get(d.id);
     if (!tx) continue;
+    if (isDispatchFixedTx(tx) || (String(d.category).trim() === 'Dispatch pay' && String(tx.date || '') >= DISPATCH_FIXED_START)) {
+      db.prepare("UPDATE bank_transactions SET status = 'ignored', entryId = NULL WHERE id = ?").run(tx.id);
+      continue;
+    }
     const r = db.prepare('INSERT INTO cash_entries (direction, date, category, amountCents, truckId, note, source, loadId, createdAt) VALUES (?, ?, ?, ?, NULL, ?, ?, NULL, ?)')
       .run(tx.direction, tx.date, String(d.category), tx.amountCents, tx.name, 'bank', now());
     db.prepare("UPDATE bank_transactions SET status = 'categorized', entryId = ? WHERE id = ?").run(r.lastInsertRowid, tx.id);
@@ -4534,6 +4566,8 @@ admin.post('/cashflow/bank/:id/categorize', (req, res) => {
   const txName = String(tx.name || '').toUpperCase();
   if (tx.direction === 'out' && (txName.includes('TRANSPORT FUNDIN') || txName.includes('METEORE') || txName.includes('GARRETT')))
     return err(res, 409, 'That debit is a fixed monthly payment and already counts automatically — use Ignore for the bank copy.');
+  if (isDispatchFixedTx(tx) || (String(category || '').trim() === 'Dispatch pay' && String(tx.date || '') >= DISPATCH_FIXED_START))
+    return err(res, 409, 'Dispatch pay is a fixed $1,200/month cost (Ali $600 + Aisha $600, start of month) and already counts automatically — use Ignore for the bank copy.');
   if (!category || !String(category).trim()) return err(res, 400, 'category is required');
   const r = db.prepare('INSERT INTO cash_entries (direction, date, category, amountCents, truckId, note, source, loadId, createdAt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
     .run(tx.direction, tx.date, String(category).trim(), tx.amountCents,
@@ -4603,6 +4637,8 @@ admin.post('/cashflow/entries/from-outlook', async (req, res) => {
       return err(res, 409, 'That email was already imported into Cash Flow.');
     if (cashEntryTwin(direction, String(category).trim(), amountCents, dateStr0, 'bank'))
       return err(res, 409, 'That payment is already in Cash Flow from the bank feed — importing it would double-count it.');
+    if (direction === 'out' && String(category).trim() === 'Dispatch pay' && dateStr0 >= DISPATCH_FIXED_START)
+      return err(res, 409, 'Dispatch pay is a fixed $1,200/month cost and already counts automatically every month.');
     if (direction === 'out' && ['Truck payment', 'Trailer rental'].includes(String(category).trim())
       && db.prepare('SELECT id FROM fixed_payments WHERE active = 1 AND amountCents = ?').get(amountCents))
       return err(res, 409, 'That is a fixed monthly payment — it already counts automatically every month.');
@@ -14045,6 +14081,56 @@ function recategorizeArshLoanRepayment20261222() {
   }
 }
 
+// One-off (owner, 2026-12-22): dispatch pay is fixed — Ali $600 +
+// Aisha $600 at the START of each month. Seed both as fixed monthly
+// payments from December 2026 (earlier months keep their actual bank
+// entries; no back-history invented) and remove December-onward
+// Dispatch pay bank entries (December showed only a $380 Zelle to
+// Aisha) so the month counts $1,200 exactly, never $1,200 + $380.
+// Idempotent via marker; isDispatchFixedTx guards future bank copies.
+function setupDispatchFixedPay20261222() {
+  try {
+    db.prepare('CREATE TABLE IF NOT EXISTS one_off_jobs (name TEXT PRIMARY KEY, doneAt TEXT)').run();
+    if (db.prepare('SELECT name FROM one_off_jobs WHERE name = ?').get('dispatch-fixed-pay-2026-12-22')) return;
+    db.prepare(`CREATE TABLE IF NOT EXISTS fixed_payments (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, category TEXT, amountCents INTEGER,
+      note TEXT, active INTEGER DEFAULT 1, createdAt TEXT)`).run();
+    for (const note of ['Dispatch pay — Ali ($600/mo, start of month)', 'Dispatch pay — Aisha ($600/mo, start of month)']) {
+      const exists = db.prepare("SELECT id FROM fixed_payments WHERE category = 'Dispatch pay' AND note = ? AND active = 1").get(note);
+      if (!exists) {
+        db.prepare('INSERT INTO fixed_payments (category, amountCents, note, createdAt) VALUES (?, ?, ?, ?)')
+          .run('Dispatch pay', 60000, note, '2026-12-01T00:00:00.000Z');
+        console.log('[DISPATCH-FIX] added fixed ' + note + ' from 2026-12');
+      }
+    }
+    // December-onward Dispatch pay entries are replaced by the fixed
+    // $1,200 — delete them and ignore their bank transactions.
+    const rows = db.prepare(
+      "SELECT id, date, amountCents, note FROM cash_entries WHERE direction = 'out' AND category = 'Dispatch pay' AND date >= ?",
+    ).all(DISPATCH_FIXED_START);
+    for (const r of rows) {
+      db.prepare("UPDATE bank_transactions SET status = 'ignored', entryId = NULL WHERE entryId = ?").run(r.id);
+      db.prepare('DELETE FROM cash_entries WHERE id = ?').run(r.id);
+      console.log(`[DISPATCH-FIX] removed entry ${r.id} ${r.date} $${(r.amountCents / 100).toFixed(2)} (${r.note || ''}) — covered by fixed dispatch pay`);
+    }
+    // Pending bank copies of dispatch pay: ignore, never provisional.
+    const pend = db.prepare("SELECT * FROM bank_transactions WHERE status = 'pending' AND direction = 'out' AND date >= ?").all(DISPATCH_FIXED_START);
+    let ignored = 0;
+    for (const tx of pend) if (isDispatchFixedTx(tx)) {
+      db.prepare("UPDATE bank_transactions SET status = 'ignored', entryId = NULL WHERE id = ?").run(tx.id);
+      ignored += 1;
+    }
+    try {
+      const cleared = db.prepare("DELETE FROM bank_rules WHERE direction = 'out' AND category = 'Dispatch pay' AND (UPPER(pattern) LIKE '%AISHA%' OR UPPER(pattern) LIKE '%ALI%')").run();
+      if (cleared.changes) console.log(`[DISPATCH-FIX] cleared ${cleared.changes} learned dispatch bank rule(s)`);
+    } catch { /* bank_rules may not exist yet */ }
+    console.log(`[DISPATCH-FIX] fixed dispatch pay $1,200/mo from 2026-12; removed ${rows.length} entr${rows.length === 1 ? 'y' : 'ies'}, ignored ${ignored} pending bank tx`);
+    db.prepare('INSERT INTO one_off_jobs (name, doneAt) VALUES (?, ?)').run('dispatch-fixed-pay-2026-12-22', now());
+  } catch (e) {
+    console.error('[DISPATCH-FIX] failed', e);
+  }
+}
+
 app.use((_req, res) => err(res, 404, 'Not found'));
 
 app.use((e, _req, res, _next) => {
@@ -14062,6 +14148,7 @@ app.listen(PORT, () => {
   repairImportedLoadData();
   refileRepairsReceipt20261201();
   recategorizeArshLoanRepayment20261222();
+  setupDispatchFixedPay20261222();
   // Relay fuel-transaction sync: once on boot, then every 30 minutes.
   // A quiet no-op unless RELAY_API_KEY is set in the environment.
   void syncRelayTransactions();
