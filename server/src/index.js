@@ -1206,6 +1206,7 @@ driver.post('/documents', upload.single('file'), (req, res) => {
     load_picture: 'a load picture',
     driver_doc: 'a document',
   };
+  if ((kind === 'fuel_receipt' || kind === 'receipt') && cleanAmountCents == null) void backfillReceiptAmounts(id);
   notifyAdmins(
     'document',
     `${req.user.name} uploaded ${DOC_LABELS[kind] || 'a document'}`,
@@ -3567,8 +3568,10 @@ function truckRangeFor(range, entries, deadheadByDriver) {
     const trips = t.driverId ? truckTripsFor(t.driverId, range) : [];
     const loadIds = new Set(trips.map((x) => x.loadId));
     const revenueCents = trips.reduce((s, x) => s + x.rateCents, 0);
-    const unattachedFuelCents = t.driverId ? db.prepare("SELECT COALESCE(SUM(amountCents), 0) AS s FROM documents WHERE kind = 'fuel_receipt' AND loadId IS NULL AND driverId = ? AND substr(createdAt, 1, 10) >= ? AND substr(createdAt, 1, 10) <= ?").get(t.driverId, entryRange.start, entryRange.end).s : 0;
-    const fuelCents = trips.reduce((s, x) => s + x.fuelCents, 0) + unattachedFuelCents;
+    const unattachedFuelCents = t.driverId ? db.prepare("SELECT COALESCE(SUM(amountCents), 0) AS s FROM documents WHERE kind IN ('fuel_receipt', 'receipt') AND loadId IS NULL AND driverId = ? AND substr(createdAt, 1, 10) >= ? AND substr(createdAt, 1, 10) <= ?").get(t.driverId, entryRange.start, entryRange.end).s : 0;
+    const relayCents = relayFuelCents(t.driverId, entryRange);
+    const fuelCents = trips.reduce((s, x) => s + x.fuelCents, 0) + unattachedFuelCents + relayCents;
+    const missingReceiptAmounts = missingReceiptAmountCount(t.driverId, loadIds, entryRange);
     // Driver pay is for ALL the loads the driver did in the period
     // (owner, 2026-11-17) — not only the ones with a rate con — so it
     // is summed over every load on the loads table for the period.
@@ -3582,7 +3585,7 @@ function truckRangeFor(range, entries, deadheadByDriver) {
     const knownM = new Set(['Driver pay', 'Maintenance', 'Repairs']);
     const otherCents = truckCostCents(entries, t.id, loadIds, entryRange, null, (c) => knownM.has(c) || c.startsWith('Fuel'));
     const costs = fuelCents + driverPayCents + maintCents + otherCents;
-    return { truckId: t.id, unitNumber: t.unitNumber, trips, revenueCents, fuelCents, driverPayCents, loadedMiles: periodLoadMiles, deadheadMiles: periodDeadheadMiles, maintCents, otherCents, profitCents: revenueCents - costs, loadsInPeriod: loadsInPeriod[ti], loadsInMonth: loadsInPeriod[ti] };
+    return { truckId: t.id, unitNumber: t.unitNumber, trips, revenueCents, fuelCents, relayFuelCents: relayCents, missingReceiptAmounts, driverPayCents, loadedMiles: periodLoadMiles, deadheadMiles: periodDeadheadMiles, maintCents, otherCents, profitCents: revenueCents - costs, loadsInPeriod: loadsInPeriod[ti], loadsInMonth: loadsInPeriod[ti] };
   });
   return { trucks, fuelTotalCents: trucks.reduce((s, t) => s + t.fuelCents, 0), totalLoads: loadsInPeriod.reduce((s, n) => s + n, 0) };
 }
@@ -3697,8 +3700,10 @@ admin.get('/cashflow', async (req, res) => {
     const revenueCents = trips.reduce((s, x) => s + x.rateCents, 0);
     // Trucks-profit fuel = the driver's uploaded fuel receipts (on his
     // loads + any uploaded without a load); driver pay = miles x $0.65.
-    const unattachedFuelCents = t.driverId ? db.prepare("SELECT COALESCE(SUM(amountCents), 0) AS s FROM documents WHERE kind = 'fuel_receipt' AND loadId IS NULL AND driverId = ?").get(t.driverId).s : 0;
-    const fuelCents = trips.reduce((s, x) => s + x.fuelCents, 0) + unattachedFuelCents;
+    const unattachedFuelCents = t.driverId ? db.prepare("SELECT COALESCE(SUM(amountCents), 0) AS s FROM documents WHERE kind IN ('fuel_receipt', 'receipt') AND loadId IS NULL AND driverId = ?").get(t.driverId).s : 0;
+    const relayCents = relayFuelCents(t.driverId, null);
+    const fuelCents = trips.reduce((s, x) => s + x.fuelCents, 0) + unattachedFuelCents + relayCents;
+    const missingReceiptAmounts = missingReceiptAmountCount(t.driverId, loadIds, null);
     // All-time driver pay likewise covers every load the driver did,
     // not only the rate-con trips listed above.
     const allLoadMiles = t.driverId ? db.prepare("SELECT COALESCE(SUM(miles), 0) AS s FROM loads WHERE driverId = ? AND status != 'cancelled' AND miles > 0").get(t.driverId).s : 0;
@@ -3712,7 +3717,7 @@ admin.get('/cashflow', async (req, res) => {
     const costs = fuelCents + driverPayCents + maintCents + otherCents;
     return {
       truckId: t.id, unitNumber: t.unitNumber, trips,
-      revenueCents, fuelCents, driverPayCents, loadedMiles: allLoadMiles, deadheadMiles: allDeadheadMiles, maintCents, otherCents,
+      revenueCents, fuelCents, relayFuelCents: relayCents, missingReceiptAmounts, driverPayCents, loadedMiles: allLoadMiles, deadheadMiles: allDeadheadMiles, maintCents, otherCents,
       profitCents: revenueCents - costs,
     };
   });
@@ -3819,7 +3824,7 @@ admin.get('/cashflow/report.csv', async (req, res) => {
       : truckMonthlyFor(monthParam, entries, advanceRows, deadheadMonthMap);
     L.push(q('LXL Cash Flow — Per-truck — ' + (weeklySection ? 'week of ' + week.start + ' to ' + week.end + ' (Mon-Mon, by delivery)' : monthParam)));
     L.push(q('Fuel note: per-truck fuel is the receipts/expenses uploaded on his loads plus unattached fuel receipts; the company Cash Flow fuel is the Pilot weekly bill. Revenue is booked rate-con revenue for loads ' + (weeklySection ? 'delivered Tue through the following Mon (Monday delivery closes the week)' : 'picked up in the month') + ', active loads included.'));
-    L.push(['Truck', 'Loads', 'Revenue', 'Fuel (receipts)', 'Driver pay', 'Maintenance and repairs', 'Other', 'Profit', 'Margin'].map(q).join(','));
+    L.push(['Truck', 'Loads', 'Revenue', 'Fuel (receipts + Relay)', 'Driver pay', 'Maintenance and repairs', 'Other', 'Profit', 'Margin'].map(q).join(','));
     for (const t of tm.trucks) L.push(['Truck ' + t.unitNumber, t.loadsInPeriod != null ? t.loadsInPeriod : t.loadsInMonth, money(t.revenueCents), money(t.fuelCents), money(t.driverPayCents), money(t.maintCents), money(t.otherCents), money(t.profitCents), t.revenueCents ? Math.round((t.profitCents / t.revenueCents) * 100) + '%' : ''].map(q).join(','));
     L.push('');
     L.push(q('Trips'));
@@ -4290,6 +4295,7 @@ admin.post('/documents', upload.single('file'), (req, res) => {
       `${load.reference} — ${label || kind.replace(/_/g, ' ')}`,
     ).catch(() => {});
   }
+  if ((kind === 'fuel_receipt' || kind === 'receipt') && (amountCents == null || amountCents === '')) void backfillReceiptAmounts(id);
   res.status(201).json(serializeDocument(row));
 });
 
@@ -5723,6 +5729,110 @@ async function buildDriverStatement(driverId) {
   }
   months.sort((a, b) => (a.month < b.month ? 1 : -1));
   return { driverId, months };
+}
+
+
+// Relay fuel that no uploaded receipt already covers (owner,
+// 2026-12-22: Trucks fuel showed too low — 1302 December $7,854 vs
+// 1301 $11,285 on almost the same work, weekly $837). Relay
+// transactions (Pilot purchases by RelayCode, driver-attributed,
+// total_paid) were imported since 2026-11-18 but never counted
+// anywhere. A Relay purchase the driver ALSO uploaded a receipt for
+// must not double-count: a transaction matched to a receipt (or a
+// load-tagged Fuel entry) of near-equal amount within 3 days is
+// skipped; unmatched Relay fuel counts. Receipts with blank amounts
+// cannot match, so their Relay purchase still counts once.
+function relayFuelCents(driverId, range) {
+  if (!driverId) return 0;
+  let txs;
+  try {
+    txs = range
+      ? db.prepare("SELECT created_at, total_paid, cash_advance FROM relay_transactions WHERE driver_id = ? AND total_paid > 0 AND substr(created_at, 1, 10) >= ? AND substr(created_at, 1, 10) <= ? ORDER BY created_at").all(driverId, range.start, range.end)
+      : db.prepare("SELECT created_at, total_paid, cash_advance FROM relay_transactions WHERE driver_id = ? AND total_paid > 0 ORDER BY created_at").all(driverId);
+  } catch { return 0; } // table absent on a fresh DB
+  if (!txs.length) return 0;
+  const receipts = db.prepare(
+    "SELECT amountCents, substr(createdAt, 1, 10) AS d FROM documents WHERE driverId = ? AND kind IN ('fuel_receipt', 'receipt') AND amountCents > 0",
+  ).all(driverId).map((r) => ({ cents: r.amountCents, day: Date.parse(r.d + 'T12:00:00Z'), used: false }));
+  const entries = db.prepare(
+    `SELECT e.amountCents, e.date AS d FROM cash_entries e JOIN loads l ON l.id = e.loadId
+     WHERE l.driverId = ? AND e.direction = 'out' AND e.category LIKE 'Fuel%' AND e.amountCents > 0`,
+  ).all(driverId).map((r) => ({ cents: r.amountCents, day: Date.parse(String(r.d).slice(0, 10) + 'T12:00:00Z'), used: false }));
+  const pool = [...receipts, ...entries];
+  let total = 0;
+  for (const tx of txs) {
+    const fuelCents = Math.round(((tx.total_paid || 0) - (tx.cash_advance || 0)) * 100);
+    if (fuelCents <= 0) continue;
+    const day = Date.parse(String(tx.created_at).slice(0, 10) + 'T12:00:00Z');
+    const tol = Math.max(200, Math.round(fuelCents * 0.01));
+    let best = null;
+    for (const r of pool) {
+      if (r.used || !Number.isFinite(r.day) || !Number.isFinite(day)) continue;
+      if (Math.abs(r.cents - fuelCents) > tol) continue;
+      if (Math.abs(r.day - day) > 3 * 86400000) continue;
+      if (!best || Math.abs(r.cents - fuelCents) < Math.abs(best.cents - fuelCents)) best = r;
+    }
+    if (best) { best.used = true; continue; }
+    total += fuelCents;
+  }
+  return total;
+}
+
+// Receipts on the period's loads (plus unattached in range) whose
+// amount is blank — they count $0 until OCR/manual entry fills them,
+// so surface the count instead of silently undercounting fuel.
+function missingReceiptAmountCount(driverId, loadIds, range) {
+  if (!driverId) return 0;
+  let n = 0;
+  const ids = [...loadIds];
+  if (ids.length) {
+    n += db.prepare(
+      `SELECT COUNT(*) AS n FROM documents WHERE kind IN ('fuel_receipt', 'receipt')
+       AND (amountCents IS NULL OR amountCents <= 0) AND loadId IN (${ids.map(() => '?').join(',')})`,
+    ).get(...ids).n;
+  }
+  n += range
+    ? db.prepare("SELECT COUNT(*) AS n FROM documents WHERE kind IN ('fuel_receipt', 'receipt') AND (amountCents IS NULL OR amountCents <= 0) AND loadId IS NULL AND driverId = ? AND substr(createdAt, 1, 10) >= ? AND substr(createdAt, 1, 10) <= ?").get(driverId, range.start, range.end).n
+    : db.prepare("SELECT COUNT(*) AS n FROM documents WHERE kind IN ('fuel_receipt', 'receipt') AND (amountCents IS NULL OR amountCents <= 0) AND loadId IS NULL AND driverId = ?").get(driverId).n;
+  return n;
+}
+
+// OCR backfill for blank receipt amounts (owner, 2026-12-22): the
+// amount is optional at upload and the app's pre-upload reader can
+// miss, leaving amountCents NULL and the receipt counting $0 in
+// Trucks fuel forever. Read the stored file server-side and fill
+// ONLY blank amounts. amountOcrTriedAt stops unreadable receipts
+// being re-OCR'd every boot; a fresh upload is tried immediately.
+let receiptOcrRunning = false;
+async function backfillReceiptAmounts(onlyId) {
+  if (receiptOcrRunning && !onlyId) return;
+  receiptOcrRunning = true;
+  try {
+    try {
+      const cols = db.prepare('PRAGMA table_info(documents)').all().map((c) => c.name);
+      if (cols.length && !cols.includes('amountOcrTriedAt')) db.exec('ALTER TABLE documents ADD COLUMN amountOcrTriedAt TEXT');
+    } catch { /* column may exist */ }
+    const rows = onlyId
+      ? db.prepare("SELECT d.id, f.storedFilename FROM documents d JOIN files f ON f.id = d.fileId WHERE d.id = ? AND d.kind IN ('fuel_receipt', 'receipt') AND (d.amountCents IS NULL OR d.amountCents <= 0)").all(onlyId)
+      : db.prepare("SELECT d.id, f.storedFilename FROM documents d JOIN files f ON f.id = d.fileId WHERE d.kind IN ('fuel_receipt', 'receipt') AND (d.amountCents IS NULL OR d.amountCents <= 0) AND d.amountOcrTriedAt IS NULL ORDER BY d.id DESC LIMIT 60").all();
+    let filled = 0;
+    for (const row of rows) {
+      try {
+        const buf = fs.readFileSync(path.join(UPLOADS_DIR, row.storedFilename));
+        const cents = detectReceiptTotalCents(await extractFileText(buf));
+        db.prepare('UPDATE documents SET amountOcrTriedAt = ? WHERE id = ?').run(now(), row.id);
+        if (cents) {
+          const r = db.prepare('UPDATE documents SET amountCents = ? WHERE id = ? AND (amountCents IS NULL OR amountCents <= 0)').run(cents, row.id);
+          if (r.changes) { filled += 1; console.log(`receipt-amount-backfill: document ${row.id} = $${(cents / 100).toFixed(2)}`); }
+        }
+      } catch (e) { console.error('receipt-amount-backfill row failed', row.id, e && e.message); }
+    }
+    if (rows.length) console.log(`receipt-amount-backfill: checked ${rows.length} blank receipts, filled ${filled}`);
+  } catch (e) {
+    console.error('receipt-amount-backfill failed', e);
+  } finally {
+    receiptOcrRunning = false;
+  }
 }
 
 function loadFuelReceiptCents(loadId) {
@@ -13365,8 +13475,10 @@ app.listen(PORT, () => {
   // Relay fuel-transaction sync: once on boot, then every 30 minutes.
   // A quiet no-op unless RELAY_API_KEY is set in the environment.
   void syncRelayTransactions();
+  void backfillReceiptAmounts();
   setInterval(() => {
     void syncRelayTransactions();
+    void backfillReceiptAmounts();
   }, RELAY_SYNC_INTERVAL_MS);
   // Daily automatic RC import (owner, 2026-11-19): checked on boot
   // and every 30 minutes; the Chicago-hour + persisted last-run-date

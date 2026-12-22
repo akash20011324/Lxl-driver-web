@@ -4505,11 +4505,11 @@ async function viewCashflow(main) {
     '<div class="cf6-sect">Expenses by category — ' + esc(monthName) + '</div><div class="cf6-wall">' + cf6ExpTiles + '</div>' +
     '<div class="cf6-sect">Income by category — ' + esc(monthName) + '</div><div class="cf6-wall">' + cf6IncTiles + '</div>' +
     '<div class="cf6-sect">Trucks — ' + esc(monthName) + '</div>' +
-    '<section class="cf6-panel"><table class="cf6-table"><tr><th>Truck</th><th class="n">Loads</th><th class="n">Revenue</th><th class="n">Fuel (receipts)</th><th class="n">Pay (mi × $0.65)</th><th class="n">Maint.</th><th class="n">Other</th><th class="n">Profit</th><th class="n">Margin</th></tr>' + cf6TruckRows + '</table>' +
+    '<section class="cf6-panel"><table class="cf6-table"><tr><th>Truck</th><th class="n">Loads</th><th class="n">Revenue</th><th class="n">Fuel (receipts + Relay)</th><th class="n">Pay (mi × $0.65)</th><th class="n">Maint.</th><th class="n">Other</th><th class="n">Profit</th><th class="n">Margin</th></tr>' + cf6TruckRows + '</table>' +
     '<div class="form-actions"><button class="btn-ghost btn-sm" id="cfDlMonthly">⬇ Download ' + esc(monthName) + ' report (CSV)</button> <button class="btn-ghost btn-sm" id="cfDlTrucks">⬇ Download per-truck ' + esc(monthName) + ' report (CSV)</button></div></section>' +
     '<div class="cf6-sect">Trucks — Weekly</div>' +
     '<div class="cf6-monthbar"><button class="btn-ghost btn-sm" id="cfWeekPrev">‹ Prev week</button><strong>' + esc(cfWeekLabel) + '</strong><button class="btn-ghost btn-sm" id="cfWeekNext">Next week ›</button></div>' +
-    '<section class="cf6-panel"><table class="cf6-table"><tr><th>Truck</th><th class="n">Loads</th><th class="n">Revenue</th><th class="n">Fuel (receipts)</th><th class="n">Pay (mi × $0.65)</th><th class="n">Maint.</th><th class="n">Other</th><th class="n">Profit</th><th class="n">Margin</th></tr>' + cf6TruckWeekRows + '</table>' +
+    '<section class="cf6-panel"><table class="cf6-table"><tr><th>Truck</th><th class="n">Loads</th><th class="n">Revenue</th><th class="n">Fuel (receipts + Relay)</th><th class="n">Pay (mi × $0.65)</th><th class="n">Maint.</th><th class="n">Other</th><th class="n">Profit</th><th class="n">Margin</th></tr>' + cf6TruckWeekRows + '</table>' +
     '<div class="form-actions"><button class="btn-ghost btn-sm" id="cfDlTrucksWeekly">⬇ Download per-truck ' + esc(cfWeekLabel) + ' report (CSV)</button></div></section>' +
     '<section class="card hidden" id="cfOutlookCard"><h3>Import from Outlook</h3>' +
     (outlook.connected
