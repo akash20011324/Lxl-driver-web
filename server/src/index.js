@@ -3552,12 +3552,9 @@ function weekRange(weekParam) {
 // Per-truck profit for one range: a pickup-date month, or the
 // Mon-Mon delivery-date week (owner, 2026-12-22: weekly spot like
 // the monthly, 2-3 loads a week, Monday delivery closes the week).
-// Monthly fuel follows the month's load set + unattached receipts
-// dated in the month. Weekly fuel is fuel actually bought that
-// week (owner, 2026-12-22: weekly fuel showed too low): every fuel
-// receipt for the truck's driver dated in the Tue-Mon window,
-// attached to any load or unattached, counted once — fueling up
-// Friday for a load delivered after Monday still counts that week.
+// Fuel follows the range's load set (owner, 2026-12-22: receipts
+// are uploaded on each load, so weekly fuel is the receipts on the
+// week's 2-3 loads) + unattached receipts dated in the range.
 // Pay/maint/other follow the range's load set; truck-tagged entries
 // use the Tue-Mon entry window for weeks.
 function truckRangeFor(range, entries, deadheadByDriver) {
@@ -3571,21 +3568,7 @@ function truckRangeFor(range, entries, deadheadByDriver) {
     const loadIds = new Set(trips.map((x) => x.loadId));
     const revenueCents = trips.reduce((s, x) => s + x.rateCents, 0);
     const unattachedFuelCents = t.driverId ? db.prepare("SELECT COALESCE(SUM(amountCents), 0) AS s FROM documents WHERE kind = 'fuel_receipt' AND loadId IS NULL AND driverId = ? AND substr(createdAt, 1, 10) >= ? AND substr(createdAt, 1, 10) <= ?").get(t.driverId, entryRange.start, entryRange.end).s : 0;
-    // Weekly: all of the driver's fuel receipts dated in the Tue-Mon
-    // window, attached or not (attribution: the attached load's
-    // driver, else the uploading driver — admin-filed receipts sit
-    // under the load's driver). Non-fuel expense receipts filed as
-    // kind 'fuel_receipt' with another category are not fuel.
-    const weeklyFuelCents = t.driverId ? db.prepare(
-      `SELECT COALESCE(SUM(d.amountCents), 0) AS s FROM documents d
-       LEFT JOIN loads l ON l.id = d.loadId
-       WHERE d.kind = 'fuel_receipt' AND (d.category IS NULL OR d.category = 'fuel')
-         AND COALESCE(l.driverId, d.driverId) = ?
-         AND substr(d.createdAt, 1, 10) >= ? AND substr(d.createdAt, 1, 10) <= ?`,
-    ).get(t.driverId, entryRange.start, entryRange.end).s : 0;
-    const fuelCents = range.by === 'delivery'
-      ? weeklyFuelCents
-      : trips.reduce((s, x) => s + x.fuelCents, 0) + unattachedFuelCents;
+    const fuelCents = trips.reduce((s, x) => s + x.fuelCents, 0) + unattachedFuelCents;
     // Driver pay is for ALL the loads the driver did in the period
     // (owner, 2026-11-17) — not only the ones with a rate con — so it
     // is summed over every load on the loads table for the period.
@@ -3835,7 +3818,7 @@ admin.get('/cashflow/report.csv', async (req, res) => {
       ? (() => { const r = truckRangeFor(week, entries, deadheadMonthMap); return { trucks: r.trucks }; })()
       : truckMonthlyFor(monthParam, entries, advanceRows, deadheadMonthMap);
     L.push(q('LXL Cash Flow — Per-truck — ' + (weeklySection ? 'week of ' + week.start + ' to ' + week.end + ' (Mon-Mon, by delivery)' : monthParam)));
-    L.push(q('Fuel note: per-truck fuel is the driver fuel receipts' + (weeklySection ? ' by receipt date in the Tue-Mon week (attached to any load or unattached)' : ' (on his loads plus unattached)') + '; the company Cash Flow fuel is the Pilot weekly bill. Revenue is booked rate-con revenue for loads ' + (weeklySection ? 'delivered Tue through the following Mon (Monday delivery closes the week)' : 'picked up in the month') + ', active loads included.'));
+    L.push(q('Fuel note: per-truck fuel is the receipts/expenses uploaded on his loads plus unattached fuel receipts; the company Cash Flow fuel is the Pilot weekly bill. Revenue is booked rate-con revenue for loads ' + (weeklySection ? 'delivered Tue through the following Mon (Monday delivery closes the week)' : 'picked up in the month') + ', active loads included.'));
     L.push(['Truck', 'Loads', 'Revenue', 'Fuel (receipts)', 'Driver pay', 'Maintenance and repairs', 'Other', 'Profit', 'Margin'].map(q).join(','));
     for (const t of tm.trucks) L.push(['Truck ' + t.unitNumber, t.loadsInPeriod != null ? t.loadsInPeriod : t.loadsInMonth, money(t.revenueCents), money(t.fuelCents), money(t.driverPayCents), money(t.maintCents), money(t.otherCents), money(t.profitCents), t.revenueCents ? Math.round((t.profitCents / t.revenueCents) * 100) + '%' : ''].map(q).join(','));
     L.push('');
@@ -5743,7 +5726,17 @@ async function buildDriverStatement(driverId) {
 }
 
 function loadFuelReceiptCents(loadId) {
-  return db.prepare("SELECT COALESCE(SUM(amountCents), 0) AS s FROM documents WHERE loadId = ? AND kind = 'fuel_receipt'").get(loadId).s;
+  // Every receipt/expense uploaded ON the load counts once (owner,
+  // 2026-12-22: weekly fuel showed too low). The app files receipts
+  // as kind 'fuel_receipt' with a category chip, but portal/older
+  // uploads also land as kind 'receipt' — those were missed. Fuel
+  // expenses entered as load-tagged cash entries (category Fuel…)
+  // were missed too: trip other excludes Fuel categories, so they
+  // vanished from both columns. Receipts with no amount entered
+  // (amountCents NULL) still count $0 — nothing to sum.
+  const docs = db.prepare("SELECT COALESCE(SUM(amountCents), 0) AS s FROM documents WHERE loadId = ? AND kind IN ('fuel_receipt', 'receipt')").get(loadId).s;
+  const entries = db.prepare("SELECT COALESCE(SUM(amountCents), 0) AS s FROM cash_entries WHERE loadId = ? AND direction = 'out' AND category LIKE 'Fuel%'").get(loadId).s;
+  return docs + entries;
 }
 
 // One trip's profit parts under the Trucks-profit rules: fuel = the
