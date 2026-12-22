@@ -4463,9 +4463,9 @@ async function viewCashflow(main) {
   const cf6Share = (part, total) => total > 0 ? Math.round((part / total) * 100) + '% of money out' : '';
   const bb = d.bankBalance || null;
   const bbWhen = bb && bb.at ? new Date(bb.at).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : '';
-  const kpiWall = cf6Tile('Money in — ' + monthName, mo.inTotalCents, 'pos') +
+  const kpiWall = cf6Tile('Revenue booked — ' + monthName, mo.bookedCents != null ? mo.bookedCents : mo.inTotalCents, 'pos', 'Cash received ' + fmtMoney(mo.inTotalCents)) +
     cf6Tile('Money out — ' + monthName, mo.outTotalCents, 'neg') +
-    cf6Tile('Profit — ' + monthName, mo.profitCents, mo.profitCents >= 0 ? 'pos' : 'neg', mo.inTotalCents ? Math.round((mo.profitCents / mo.inTotalCents) * 100) + '% of money in' : '') +
+    cf6Tile('Profit — ' + monthName, mo.profitCents, mo.profitCents >= 0 ? 'pos' : 'neg', (mo.bookedCents ? Math.round((mo.profitCents / mo.bookedCents) * 100) + '% of booked revenue · ' : '') + 'cash net ' + fmtMoney(mo.cashProfitCents != null ? mo.cashProfitCents : mo.profitCents)) +
     (bb ? '<div class="cf6-tile gold"><div class="cf6-lab">Bank — ' + esc(bb.name || 'Bank') + ' ••' + esc(bb.mask || '') + '</div><div class="cf6-val">' + fmtMoney(Number.isFinite(bb.availableCents) ? bb.availableCents : bb.currentCents) + '</div><div class="cf6-sub">Posted ' + fmtMoney(bb.currentCents) + (bbWhen ? ' · ' + esc(bbWhen) : '') + '</div></div>' : cf6Tile('Bank', 0, 'gold', 'Not connected'));
   const outSorted = [...(mo.outGroups || [])].sort((a, b) => b.amountCents - a.amountCents);
   const cf6Donut = (() => {
@@ -4491,7 +4491,7 @@ async function viewCashflow(main) {
   const allTimeWall = cf6Tile('Booked (rate cons)', d.bookedCents || 0, '') +
     cf6Tile('Received', d.receivedCents || 0, 'pos') +
     cf6Tile('Paid out', d.outCents || 0, 'neg') +
-    cf6Tile('Net', d.netCents || 0, (d.netCents || 0) >= 0 ? 'pos' : 'neg');
+    cf6Tile('Net cash', d.netCents || 0, (d.netCents || 0) >= 0 ? 'pos' : 'neg', 'Profit booked−out ' + fmtMoney(d.operatingProfitCents != null ? d.operatingProfitCents : (d.bookedCents || 0) - (d.outCents || 0)));
   const cf6ExpTilesAll = [...(totals.outGroups || [])].sort((a, b) => b.amountCents - a.amountCents).map((g) => cf6Tile(g.category + (g.fixed ? ' · fixed' : ''), g.amountCents, 'neg', cf6Share(g.amountCents, d.outCents || 0))).join('');
   const cf6IncTilesAll = [...(totals.inGroups || [])].sort((a, b) => b.amountCents - a.amountCents).map((g) => cf6Tile(g.category, g.amountCents, 'pos')).join('');
   main.innerHTML = '<div class="rc-head"><h1>Cash Flow</h1><span>' +
@@ -4550,7 +4550,7 @@ async function viewCashflow(main) {
     (bankPending.length ? bankPending.map(bankRow).join('') : '<p class="empty">Nothing waiting — every bank transaction is handled.</p>') +
     '<h2 class="cf-h2">Entries</h2>' +
     (entries.length ? entries.map(entryRow).join('') : '<p class="empty">No entries yet — import from Outlook or add the first one.</p>') +
-    '<p class="small muted">Company books above run on the Pilot weekly bill for fuel. In the trucks table, fuel is the driver\'s uploaded receipts and driver pay is miles × $0.65. Approved driver advances are counted automatically in the company books.</p>';
+    '<p class="small muted">Monthly profit is booked rate-con revenue for loads picked up that month minus that month\'s money out; cash received (factoring) is shown separately because it lags the work. Company books run on the Pilot weekly bill for fuel. In the trucks table, fuel is the driver\'s uploaded receipts plus Relay, and driver pay is miles × $0.65. Approved driver advances are counted automatically in the company books.</p>';
   const addCard = main.querySelector('#cfAddCard');
   const outlookCard = main.querySelector('#cfOutlookCard');
   const form = main.querySelector('#cfEntryForm');

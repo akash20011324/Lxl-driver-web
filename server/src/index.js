@@ -3506,6 +3506,45 @@ function bookedRateCents() {
   ).get().s;
 }
 
+// Booked revenue for one pickup month (all drivers, unassigned
+// included) — the revenue side of monthly profit. Monthly profit
+// used to be factoring CASH received that month minus expenses that
+// month, so a month with $84k booked but only $56k factored/received
+// showed a loss while both trucks were profitable (owner,
+// 2026-12-22: "according to cash flow we are never in profit").
+// Profit is booked revenue minus the month's expenses; factoring
+// received stays visible separately as cash in.
+function bookedMonthCents(monthParam) {
+  const r = monthRange(monthParam);
+  return db.prepare(
+    `SELECT COALESCE(SUM(COALESCE(rc.rateCents, 0)), 0) AS s FROM loads l ${RC_RATE_JOIN}
+     WHERE l.status != 'cancelled'
+       AND substr(l.pickupAt, 1, 10) >= ? AND substr(l.pickupAt, 1, 10) <= ?`,
+  ).get(r.start, r.end).s;
+}
+
+// The same money must never enter the books twice from two sources:
+// an OTR schedule imported from Outlook AND the bank BOLT deposit,
+// a Pilot weekly invoice from Outlook AND the bank Pilot debit, a
+// US Premium notice AND its bank debit. Exact amount + category
+// within a week across the bank/outlook sources is the same payment.
+const CASH_DEDUPE_CATEGORIES = new Set(['Factoring payment', 'Fuel (Pilot weekly)', 'Insurance']);
+function cashEntryTwin(direction, category, amountCents, date, otherSource) {
+  if (!CASH_DEDUPE_CATEGORIES.has(category)) return null;
+  // Pilot/Relay fuel (owner, 2026-12-22): the Pilot weekly bill,
+  // its bank debit, and Relay/email receipts are the SAME purchases
+  // (Relay is connected to Pilot) — count once. The bill total and
+  // the bank debit can differ by fees, so fuel matches within
+  // $2 / 1%; factoring and insurance must match to the cent.
+  const tol = category === 'Fuel (Pilot weekly)' ? Math.max(200, Math.round(amountCents * 0.01)) : 0;
+  return db.prepare(
+    `SELECT id, date, source FROM cash_entries
+     WHERE direction = ? AND category = ? AND ABS(amountCents - ?) <= ? AND source = ?
+       AND ABS(julianday(date) - julianday(?)) <= 7
+     ORDER BY ABS(amountCents - ?) ASC, id DESC LIMIT 1`,
+  ).get(direction, category, amountCents, tol, otherSource, date, amountCents) || null;
+}
+
 // Maintenance/other costs for a truck: entries tagged to the truck,
 // plus entries tagged to one of the truck's loads in scope (a
 // load-tagged cost must not vanish from the truck total just because
@@ -3691,6 +3730,7 @@ admin.get('/cashflow', async (req, res) => {
   }
   const monthInTotal = monthIn.reduce((s, x) => s + x.amountCents, 0);
   const monthOutTotal = monthOut.reduce((s, x) => s + x.amountCents, 0);
+  const monthBookedCents = bookedMonthCents(monthParam);
   // Per-truck: trip revenue from rate cons (via the load's driver), costs
   // from the entries tagged to the truck, profit after fuel + driver pay.
   const truckRows = db.prepare('SELECT * FROM trucks ORDER BY unitNumber').all();
@@ -3748,11 +3788,12 @@ admin.get('/cashflow', async (req, res) => {
   let bankBalance = null;
   try { bankBalance = JSON.parse(getMeta(db, 'bank_balance') || 'null'); } catch { bankBalance = null; }
   res.json({
-    bookedCents: rcTotal, receivedCents, outCents: outCentsTotal, netCents: receivedCents - outCentsTotal, weekly, bankBalance,
+    bookedCents: rcTotal, receivedCents, outCents: outCentsTotal, netCents: receivedCents - outCentsTotal,
+    operatingProfitCents: rcTotal - outCentsTotal, weekly, bankBalance,
     entries: all.slice(0, 60), fixed,
     bankPending: db.prepare("SELECT * FROM bank_transactions WHERE status = 'pending' ORDER BY date DESC, id DESC LIMIT 40").all()
       .map((t) => ({ id: t.id, date: t.date, name: t.name, amountCents: t.amountCents, direction: t.direction })),
-    month: { key: monthParam, inGroups: monthIn, outGroups: monthOut, inTotalCents: monthInTotal, outTotalCents: monthOutTotal, profitCents: monthInTotal - monthOutTotal },
+    month: { key: monthParam, inGroups: monthIn, outGroups: monthOut, inTotalCents: monthInTotal, outTotalCents: monthOutTotal, bookedCents: monthBookedCents, profitCents: monthBookedCents - monthOutTotal, cashProfitCents: monthInTotal - monthOutTotal },
     trucks: trucksOut, loads, totals, truckMonthly: tm.trucks, monthFuelTotalCents: tm.monthFuelTotalCents,
     week: { start: week.start, end: week.end }, truckWeekly: tw.trucks, weekFuelTotalCents: tw.fuelTotalCents,
   });
@@ -3790,7 +3831,8 @@ admin.get('/cashflow/report.csv', async (req, res) => {
     for (const [cat, v] of cats) L.push([cat, money(v.i), money(v.o)].map(q).join(','));
     L.push(['TOTAL', money(inT), money(outT)].map(q).join(','));
     L.push([q('Booked (rate cons)'), q(money(rcTotal))].join(','));
-    L.push([q('Net (received - out)'), q(money(inT - outT))].join(','));
+    L.push([q('Profit (booked - out)'), q(money(rcTotal - outT))].join(','));
+    L.push([q('Cash net (received - out)'), q(money(inT - outT))].join(','));
   } else if (section === 'monthly') {
     const inMonth = (e) => (e.date || '').startsWith(monthParam);
     const mIn = cashGroupBy(all.filter((e) => e.direction === 'in' && inMonth(e)));
@@ -3816,7 +3858,10 @@ admin.get('/cashflow/report.csv', async (req, res) => {
     L.push(['Category', 'Amount'].map(q).join(','));
     for (const g of mOut) L.push([g.category, money(g.amountCents)].map(q).join(','));
     L.push(['Total out', money(outT)].map(q).join(','));
-    L.push(['PROFIT', money(inT - outT)].map(q).join(','));
+    const bookedM = bookedMonthCents(monthParam);
+    L.push(['Booked revenue (rate cons, pickup month)', money(bookedM)].map(q).join(','));
+    L.push(['PROFIT (booked revenue - money out)', money(bookedM - outT)].map(q).join(','));
+    L.push(['Cash net (money in received - money out)', money(inT - outT)].map(q).join(','));
   } else {
     const weeklySection = section === 'trucks-weekly';
     const tm = weeklySection
@@ -3975,6 +4020,12 @@ function autoCategorizeTx(tx) {
   }
   const category = matchBankCategory(tx);
   if (!category) return false;
+  // Already in the books from an Outlook import (same amount +
+  // category within a week) — the bank copy must not count again.
+  if (cashEntryTwin(tx.direction, category, tx.amountCents, tx.date, 'outlook')) {
+    db.prepare("UPDATE bank_transactions SET status = 'ignored', entryId = NULL WHERE id = ?").run(tx.id);
+    return true;
+  }
   const r = db.prepare('INSERT INTO cash_entries (direction, date, category, amountCents, truckId, note, source, loadId, createdAt) VALUES (?, ?, ?, ?, NULL, ?, ?, NULL, ?)')
     .run(tx.direction, tx.date, category, tx.amountCents, tx.name, 'bank', now());
   db.prepare("UPDATE bank_transactions SET status = 'categorized', entryId = ? WHERE id = ?").run(r.lastInsertRowid, tx.id);
@@ -4045,6 +4096,11 @@ admin.post('/cashflow/bank/:id/categorize', (req, res) => {
   if (!tx) return err(res, 404, 'Bank transaction not found');
   if (tx.status !== 'pending') return err(res, 400, 'That transaction is already handled');
   const { category, truckId, loadId, note } = req.body || {};
+  // Fixed-payment payees count automatically — categorizing their
+  // bank debit by hand would double-count the truck/trailer payment.
+  const txName = String(tx.name || '').toUpperCase();
+  if (tx.direction === 'out' && (txName.includes('TRANSPORT FUNDIN') || txName.includes('METEORE') || txName.includes('GARRETT')))
+    return err(res, 409, 'That debit is a fixed monthly payment and already counts automatically — use Ignore for the bank copy.');
   if (!category || !String(category).trim()) return err(res, 400, 'category is required');
   const r = db.prepare('INSERT INTO cash_entries (direction, date, category, amountCents, truckId, note, source, loadId, createdAt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
     .run(tx.direction, tx.date, String(category).trim(), tx.amountCents,
@@ -4106,6 +4162,17 @@ admin.post('/cashflow/entries/from-outlook', async (req, res) => {
     const amountCents = cashAmountFromBody(req.body);
     if (!amountCents) return err(res, 400, 'amount must be a positive number');
     if (!category || !String(category).trim()) return err(res, 400, 'category is required');
+    const dateStr0 = date && /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : new Date().toISOString().slice(0, 10);
+    // Never book the same money twice: same email re-imported, the
+    // bank copy already categorized, or a fixed monthly payment
+    // (truck/trailer) that already counts automatically.
+    if (db.prepare('SELECT id FROM cash_entries WHERE outlookMessageId = ?').get(String(messageId)))
+      return err(res, 409, 'That email was already imported into Cash Flow.');
+    if (cashEntryTwin(direction, String(category).trim(), amountCents, dateStr0, 'bank'))
+      return err(res, 409, 'That payment is already in Cash Flow from the bank feed — importing it would double-count it.');
+    if (direction === 'out' && ['Truck payment', 'Trailer rental'].includes(String(category).trim())
+      && db.prepare('SELECT id FROM fixed_payments WHERE active = 1 AND amountCents = ?').get(amountCents))
+      return err(res, 409, 'That is a fixed monthly payment — it already counts automatically every month.');
     const user = getUserById(req.user.id);
     const { att, fileBuffer } = await outlookAttachmentBuffer(user, messageId, attachmentId);
     // Files live on disk (multer pattern): write the buffer, then the row.
