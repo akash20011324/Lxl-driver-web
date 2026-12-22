@@ -1412,11 +1412,9 @@ async function liveProbeMaintenance() {
   return [await api('/api/admin/maintenance')];
 }
 async function liveProbeCashflow() {
-  const [data, trucks] = await Promise.all([
-    api('/api/admin/cashflow' + ((cfMonthKey || cfWeekKey) ? '?' + [cfMonthKey ? 'month=' + cfMonthKey : '', cfWeekKey ? 'week=' + cfWeekKey : ''].filter(Boolean).join('&') : '')),
-    api('/api/admin/trucks').catch(() => []),
-  ]);
-  return [data, trucks];
+  // Cheap version signature only — the full Cash Flow payload every
+  // 10s was itself keeping the server busy (2026-12-22).
+  return [await api('/api/admin/cashflow/version?month=' + (cfMonthKey || '') + '&week=' + (cfWeekKey || '')).catch(() => null)];
 }
 async function liveProbeRateCons() {
   const [rcs, loads] = await Promise.all([
@@ -4379,18 +4377,59 @@ async function cfDownloadDiagnostic() {
   } catch (e) { toast('Could not download the diagnostic.', 'err'); }
 }
 
+function cfWeekLabelFor(start, end) {
+  if (!start) return 'this week';
+  const fmt = (ds, withYear) => new Date(ds + 'T12:00:00').toLocaleDateString('en-US', withYear ? { month: 'short', day: 'numeric', year: 'numeric' } : { month: 'short', day: 'numeric' });
+  const sameMonth = start.slice(0, 7) === end.slice(0, 7);
+  const sameYear = start.slice(0, 4) === end.slice(0, 4);
+  return 'Week of ' + fmt(start, !sameYear) + ' – ' + (sameMonth ? new Date(end + 'T12:00:00').getDate() : fmt(end, false)) + ', ' + end.slice(0, 4) + ' (Mon–Mon, by delivery)';
+}
+function cfTruckWeekRowsHtml(stats) {
+  return (stats || []).map((t) => '<tr><td><strong>' + esc(t.unitNumber) + '</strong></td><td class="n">' + (t.loadsInPeriod != null ? t.loadsInPeriod : (t.trips ? t.trips.length : 0)) + '</td><td class="n">' + fmtMoney(t.revenueCents) + '</td><td class="n">' + fmtMoney(t.fuelCents) + '</td><td class="n">' + fmtMoney(t.driverPayCents) + '</td><td class="n">' + fmtMoney(t.maintCents) + '</td><td class="n">' + fmtMoney(t.otherCents) + '</td><td class="n" style="color:' + (t.profitCents >= 0 ? '#4ade80' : '#f87171') + ';font-weight:800">' + fmtMoney(t.profitCents) + '</td><td class="n">' + (t.revenueCents ? Math.round((t.profitCents / t.revenueCents) * 100) + '%' : '—') + '</td></tr>').join('');
+}
 let cfNavBusy = false;
-function cfShiftWeek(delta) {
+async function cfShiftWeek(delta) {
   if (cfNavBusy) return; // double-tap must not queue stale renders
-  cfNavBusy = true;
-  document.querySelectorAll('#cfWeekPrev, #cfWeekNext, #cfMonthPrev, #cfMonthNext').forEach((b) => { b.disabled = true; b.textContent = 'Loading…'; });
   const base = cfWeekKey || new Date().toISOString().slice(0, 10);
   const dt = new Date(base + 'T12:00:00');
   dt.setDate(dt.getDate() + delta * 7);
-  cfWeekKey = dt.toISOString().slice(0, 10);
-  Promise.resolve(renderAdminView('cashflow')).finally(() => { cfNavBusy = false; });
+  const target = dt.toISOString().slice(0, 10);
+  const panel = document.getElementById('cfWeekPanel');
+  const label = document.getElementById('cfWeekLabel');
+  const rows = document.getElementById('cfWeekRows');
+  if (!panel || !label || !rows) { cfWeekKey = target; renderAdminView('cashflow'); return; }
+  // Reload ONLY the weekly table: page, scroll and monthly data stay
+  // put; small loading state on the weekly panel alone.
+  cfNavBusy = true;
+  const prevBtn = document.getElementById('cfWeekPrev');
+  const nextBtn = document.getElementById('cfWeekNext');
+  const prevText = prevBtn ? prevBtn.textContent : '';
+  const nextText = nextBtn ? nextBtn.textContent : '';
+  if (prevBtn) prevBtn.disabled = true;
+  if (nextBtn) nextBtn.disabled = true;
+  const clicked = delta < 0 ? prevBtn : nextBtn;
+  if (clicked) clicked.textContent = 'Loading…';
+  panel.style.opacity = '0.55';
+  try {
+    const d = await api('/api/admin/cashflow/trucks-weekly?week=' + target);
+    if (d && d.week && d.week.start) cfWeekKey = d.week.start;
+    else cfWeekKey = target;
+    label.textContent = cfWeekLabelFor(d.week.start, d.week.end);
+    rows.innerHTML = cfTruckWeekRowsHtml(d.truckWeekly);
+    const dl = document.getElementById('cfDlTrucksWeekly');
+    if (dl) dl.textContent = '⬇ Download per-truck ' + label.textContent + ' report (CSV)';
+  } catch (e) {
+    showError(e);
+    rows.innerHTML = '<tr><td colspan="9">Could not load that week. <button class="btn-ghost btn-sm" id="cfWeekRetry">Retry</button></td></tr>';
+    const rb = document.getElementById('cfWeekRetry');
+    if (rb) rb.addEventListener('click', () => { cfWeekKey = base; cfShiftWeek(delta); });
+  } finally {
+    panel.style.opacity = '';
+    if (prevBtn) { prevBtn.disabled = false; prevBtn.textContent = prevText; }
+    if (nextBtn) { nextBtn.disabled = false; nextBtn.textContent = nextText; }
+    cfNavBusy = false;
+  }
 }
-
 function cfShiftMonth(delta) {
   if (cfNavBusy) return;
   cfNavBusy = true;
@@ -4535,7 +4574,7 @@ async function viewCashflow(main) {
     (mo.loanRepaymentCents ? cf6Tile('Loan repayment', mo.loanRepaymentCents, 'neg', 'principal — cash out, not in profit') : '');
   const cf6IncTiles = [...(mo.inGroups || [])].sort((a, b) => b.amountCents - a.amountCents).map((g) => cf6Tile(g.category, g.amountCents, 'pos')).join('');
   const cf6TruckRows = truckMonthStats.map((t) => '<tr><td><strong>' + esc(t.unitNumber) + '</strong></td><td class="n">' + (t.loadsInMonth != null ? t.loadsInMonth : (t.trips ? t.trips.length : 0)) + '</td><td class="n">' + fmtMoney(t.revenueCents) + '</td><td class="n">' + fmtMoney(t.fuelCents) + '</td><td class="n">' + fmtMoney(t.driverPayCents) + '</td><td class="n">' + fmtMoney(t.maintCents) + '</td><td class="n">' + fmtMoney(t.otherCents) + '</td><td class="n" style="color:' + (t.profitCents >= 0 ? '#4ade80' : '#f87171') + ';font-weight:800">' + fmtMoney(t.profitCents) + '</td><td class="n">' + (t.revenueCents ? Math.round((t.profitCents / t.revenueCents) * 100) + '%' : '—') + '</td></tr>').join('');
-  const cf6TruckWeekRows = truckWeekStats.map((t) => '<tr><td><strong>' + esc(t.unitNumber) + '</strong></td><td class="n">' + (t.loadsInPeriod != null ? t.loadsInPeriod : (t.trips ? t.trips.length : 0)) + '</td><td class="n">' + fmtMoney(t.revenueCents) + '</td><td class="n">' + fmtMoney(t.fuelCents) + '</td><td class="n">' + fmtMoney(t.driverPayCents) + '</td><td class="n">' + fmtMoney(t.maintCents) + '</td><td class="n">' + fmtMoney(t.otherCents) + '</td><td class="n" style="color:' + (t.profitCents >= 0 ? '#4ade80' : '#f87171') + ';font-weight:800">' + fmtMoney(t.profitCents) + '</td><td class="n">' + (t.revenueCents ? Math.round((t.profitCents / t.revenueCents) * 100) + '%' : '—') + '</td></tr>').join('');
+  const cf6TruckWeekRows = cfTruckWeekRowsHtml(truckWeekStats);
   const allTimeWall = cf6Tile('Booked (rate cons)', d.bookedCents || 0, '', d.unpricedLoadsAllTime ? d.unpricedLoadsAllTime + ' loads unpriced (no rate con)' : '') +
     cf6Tile('Received', d.receivedCents || 0, 'pos', d.otherIncomeCents ? 'incl. broker/other ' + fmtMoney(d.otherIncomeCents) : '') +
     cf6Tile('Paid out', d.outCents || 0, 'neg', d.loanRepaymentCents ? 'incl. loan repayment ' + fmtMoney(d.loanRepaymentCents) + ' (not in profit)' : '') +
@@ -4557,8 +4596,8 @@ async function viewCashflow(main) {
     '<section class="cf6-panel"><table class="cf6-table"><tr><th>Truck</th><th class="n">Loads</th><th class="n">Revenue</th><th class="n">Fuel (Relay)</th><th class="n">Pay (mi × $0.65)</th><th class="n">Maint.</th><th class="n">Other</th><th class="n">Profit</th><th class="n">Margin</th></tr>' + cf6TruckRows + '</table>' +
     '<div class="form-actions"><button class="btn-ghost btn-sm" id="cfDlMonthly">⬇ Download ' + esc(monthName) + ' report (CSV)</button> <button class="btn-ghost btn-sm" id="cfDlTrucks">⬇ Download per-truck ' + esc(monthName) + ' report (CSV)</button></div></section>' +
     '<div class="cf6-sect">Trucks — Weekly</div>' +
-    '<div class="cf6-monthbar"><button class="btn-ghost btn-sm" id="cfWeekPrev">‹ Prev week</button><strong>' + esc(cfWeekLabel) + '</strong><button class="btn-ghost btn-sm" id="cfWeekNext">Next week ›</button></div>' +
-    '<section class="cf6-panel"><table class="cf6-table"><tr><th>Truck</th><th class="n">Loads</th><th class="n">Revenue</th><th class="n">Fuel (receipts on loads)</th><th class="n">Pay (mi × $0.65)</th><th class="n">Maint.</th><th class="n">Other</th><th class="n">Profit</th><th class="n">Margin</th></tr>' + cf6TruckWeekRows + '</table>' +
+    '<div class="cf6-monthbar"><button class="btn-ghost btn-sm" id="cfWeekPrev">‹ Prev week</button><strong id="cfWeekLabel">' + esc(cfWeekLabel) + '</strong><button class="btn-ghost btn-sm" id="cfWeekNext">Next week ›</button></div>' +
+    '<section class="cf6-panel" id="cfWeekPanel"><table class="cf6-table"><tr><th>Truck</th><th class="n">Loads</th><th class="n">Revenue</th><th class="n">Fuel (receipts on loads)</th><th class="n">Pay (mi × $0.65)</th><th class="n">Maint.</th><th class="n">Other</th><th class="n">Profit</th><th class="n">Margin</th></tr><tbody id="cfWeekRows">' + cf6TruckWeekRows + '</tbody></table>' +
     '<div class="form-actions"><button class="btn-ghost btn-sm" id="cfDlTrucksWeekly">⬇ Download per-truck ' + esc(cfWeekLabel) + ' report (CSV)</button></div></section>' +
     '<section class="card hidden" id="cfOutlookCard"><h3>Import from Outlook</h3>' +
     (outlook.connected

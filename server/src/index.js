@@ -3674,6 +3674,40 @@ function fixedMonthsThrough(f, throughMonth) {
   return (ty - sy) * 12 + (tm - sm) + 1;
 }
 
+// Weekly Trucks only (owner, 2026-12-22): Prev/Next must not refetch
+// the whole Cash Flow page (monthly + all-time + deadhead history took
+// 30-60s and blanked the page). This computes just the Mon-Mon week:
+// legs into that week's loads, entries scoped to the week, receipts on
+// the week's loads. Target <2s.
+admin.get('/cashflow/trucks-weekly', async (req, res) => {
+  const week = weekRange(req.query.week);
+  const deadheadWeekMap = await rangeDeadheadByDriver(week);
+  const entryRange = { start: week.entryStart, end: week.end };
+  const entries = db.prepare(
+    `SELECT direction, date, category, amountCents, truckId, loadId FROM cash_entries
+     WHERE direction = 'out' AND (
+       (truckId IS NOT NULL AND date >= ? AND date <= ?)
+       OR loadId IN (SELECT id FROM loads WHERE status != 'cancelled'
+                     AND substr(deliveryAt, 1, 10) > ? AND substr(deliveryAt, 1, 10) <= ?))`,
+  ).all(entryRange.start, entryRange.end, week.start, week.end)
+    .map((e) => ({ direction: e.direction, date: e.date, category: e.category, amountCents: e.amountCents, truckId: e.truckId ?? null, loadId: e.loadId ?? null }));
+  const tw = truckRangeFor(week, entries, deadheadWeekMap);
+  res.json({ week: { start: week.start, end: week.end }, truckWeekly: tw.trucks, weekFuelTotalCents: tw.fuelTotalCents });
+});
+
+// Cheap change signature for the 10s live refresh: counts/max ids only,
+// instead of recomputing the entire Cash Flow payload every tick.
+admin.get('/cashflow/version', (req, res) => {
+  const one = (sql) => { try { return db.prepare(sql).get(); } catch { return {}; } };
+  res.json({
+    entries: one('SELECT COUNT(*) AS n, COALESCE(MAX(id),0) AS m FROM cash_entries'),
+    loads: one('SELECT COUNT(*) AS n, COALESCE(MAX(id),0) AS m FROM loads'),
+    docs: one('SELECT COUNT(*) AS n, COALESCE(MAX(id),0) AS m, COALESCE(SUM(amountCents),0) AS s FROM documents'),
+    relay: one('SELECT COUNT(*) AS n, COALESCE(MAX(id),0) AS m FROM relay_transactions'),
+    month: req.query.month || '', week: req.query.week || '',
+  });
+});
+
 admin.get('/cashflow', async (req, res) => {
   // Trucks profit pays drivers by the mile: fill in road miles for any
   // load still missing them (cached on the load afterwards).
