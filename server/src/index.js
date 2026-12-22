@@ -3430,7 +3430,37 @@ function cashMergedEntries() {
     driverId: a.driverId, note: a.driverName ? 'Advance — ' + a.driverName : 'Advance',
     source: 'advance', virtual: true,
   }));
-  return { entries, advanceRows, all: [...entries, ...advances] };
+  // Bank transactions not yet in the categorized books still are
+  // real money (owner, 2026-12-22: December profit ignored $3,042.11
+  // of pending bank outflows). Plaid-pending transactions and the
+  // uncategorized queue count provisionally in every Cash Flow
+  // total — categorized by the same rules where possible, else
+  // "Uncategorized pending" — never silently dropped. They are NOT
+  // cash_entries: when a pending transaction posts, its row flips
+  // to posted and auto-categorization creates the real entry, so
+  // the provisional amount is replaced, never double-counted.
+  // Fixed-payment payees are excluded (fixed payments already count).
+  let provisional = [];
+  try {
+    ensureBankPendingColumns();
+    provisional = db.prepare("SELECT * FROM bank_transactions WHERE status = 'pending'").all()
+      .filter((tx) => !(tx.direction === 'out' && /TRANSPORT FUNDIN|METEORE|GARRETT/.test(String(tx.name || '').toUpperCase())))
+      .map((tx) => ({
+        direction: tx.direction, date: tx.date,
+        category: matchBankCategory(tx) || 'Uncategorized pending',
+        amountCents: tx.amountCents, truckId: null, loadId: null,
+        source: 'bank-pending', pending: true, plaidPending: !!tx.plaidPending,
+        bankTxId: tx.id, note: tx.name,
+      }));
+  } catch { provisional = []; }
+  return { entries, advanceRows, provisional, all: [...entries, ...advances, ...provisional] };
+}
+
+function ensureBankPendingColumns() {
+  const cols = db.prepare('PRAGMA table_info(bank_transactions)').all().map((c) => c.name);
+  if (!cols.length) return;
+  if (!cols.includes('plaidPending')) db.exec('ALTER TABLE bank_transactions ADD COLUMN plaidPending INTEGER DEFAULT 0');
+  if (!cols.includes('pendingTxId')) db.exec('ALTER TABLE bank_transactions ADD COLUMN pendingTxId TEXT');
 }
 
 // Aggregates (totals, monthly groups, per-truck months) must cover EVERY
@@ -3751,7 +3781,7 @@ admin.get('/cashflow', async (req, res) => {
   }));
   const all = [...entries, ...advances].sort((a, b) => (b.date || '').localeCompare(a.date || ''));
   const agg = cashAllEntries();
-  const receivedCents = agg.entries.filter((e) => e.direction === 'in').reduce((s, e) => s + e.amountCents, 0);
+  const receivedCents = agg.all.filter((e) => e.direction === 'in').reduce((s, e) => s + e.amountCents, 0);
   const outCents = agg.all.filter((e) => e.direction === 'out').reduce((s, e) => s + e.amountCents, 0);
   const weekly = [];
   const todayD = new Date();
@@ -3876,7 +3906,7 @@ admin.get('/cashflow', async (req, res) => {
   // (owner, 2026-12-22). Factoring received is the cash form of
   // booked revenue, so other income = received - factoring.
   const loanRepaymentCents = agg.all.filter(isLoanRepayment).reduce((s, e) => s + e.amountCents, 0);
-  const factoringReceivedCents = agg.entries.filter((e) => e.direction === 'in' && e.category === 'Factoring payment').reduce((s, e) => s + e.amountCents, 0);
+  const factoringReceivedCents = agg.all.filter((e) => e.direction === 'in' && e.category === 'Factoring payment').reduce((s, e) => s + e.amountCents, 0);
   const otherIncomeCents = receivedCents - factoringReceivedCents;
   const unpricedLoadsAllTime = db.prepare(`SELECT COUNT(*) AS n FROM loads l ${RC_RATE_JOIN} WHERE l.status != 'cancelled' AND rc.id IS NULL`).get().n;
   res.json({
@@ -3885,8 +3915,13 @@ admin.get('/cashflow', async (req, res) => {
     factoringReceivedCents, otherIncomeCents, unpricedLoadsAllTime, weekly, bankBalance,
     entries: all.slice(0, 60), fixed,
     bankPending: db.prepare("SELECT * FROM bank_transactions WHERE status = 'pending' ORDER BY date DESC, id DESC LIMIT 40").all()
-      .map((t) => ({ id: t.id, date: t.date, name: t.name, amountCents: t.amountCents, direction: t.direction })),
-    month: { key: monthParam, inGroups: monthIn, outGroups: monthOut, inTotalCents: monthInTotal, outTotalCents: monthOutTotal, loanRepaymentCents: monthLoanCents, cashOutTotalCents: monthOutTotal + monthLoanCents, bookedCents: monthBookedCents, profitCents: monthBookedCents - monthOutTotal, cashProfitCents: monthInTotal - monthOutTotal - monthLoanCents },
+      .map((t) => ({ id: t.id, date: t.date, name: t.name, amountCents: t.amountCents, direction: t.direction, plaidPending: !!t.plaidPending })),
+    month: { key: monthParam, inGroups: monthIn, outGroups: monthOut, inTotalCents: monthInTotal, outTotalCents: monthOutTotal, loanRepaymentCents: monthLoanCents, cashOutTotalCents: monthOutTotal + monthLoanCents, bookedCents: monthBookedCents, profitCents: monthBookedCents - monthOutTotal, cashProfitCents: monthInTotal - monthOutTotal - monthLoanCents,
+      pendingInCents: (agg.provisional || []).filter((e) => e.direction === 'in' && inMonth(e)).reduce((s2, e) => s2 + e.amountCents, 0),
+      pendingOutCents: (agg.provisional || []).filter((e) => e.direction === 'out' && !isLoanRepayment(e) && inMonth(e)).reduce((s2, e) => s2 + e.amountCents, 0),
+      pendingCount: (agg.provisional || []).filter((e) => inMonth(e)).length,
+      isCurrentMonth: monthParam === new Date().toISOString().slice(0, 7),
+      throughDate: new Date().toISOString().slice(0, 10) },
     trucks: trucksOut, loads, totals, truckMonthly: tm.trucks, monthFuelTotalCents: tm.monthFuelTotalCents,
     week: { start: week.start, end: week.end }, truckWeekly: tw.trucks, weekFuelTotalCents: tw.fuelTotalCents,
   });
@@ -3962,6 +3997,12 @@ admin.get('/cashflow/report.csv', async (req, res) => {
     const bookedM = bookedMonthCents(monthParam);
     L.push(['Booked revenue (rate cons, pickup month)', money(bookedM)].map(q).join(','));
     if (loanM) L.push(['Loan repayment (principal, cash out, not in profit)', money(loanM)].map(q).join(','));
+    const pend = (all.filter((e) => e.pending && inMonth(e)));
+    const pendOut = pend.filter((e) => e.direction === 'out' && !isLoanRepayment(e)).reduce((s2, e) => s2 + e.amountCents, 0);
+    const pendIn = pend.filter((e) => e.direction === 'in').reduce((s2, e) => s2 + e.amountCents, 0);
+    if (pend.length) L.push(['Pending bank transactions included above (in / out, ' + pend.length + ' txns)', money(pendIn) + ' / ' + money(pendOut)].map(q).join(','));
+    if (monthParam === new Date().toISOString().slice(0, 7))
+      L.push([q('NOTE: current month — profit is month-to-date through ' + new Date().toISOString().slice(0, 10) + '; booked revenue includes loads booked through month-end, expenses only through today')], );
     L.push(['PROFIT (booked revenue - operating money out)', money(bookedM - outT)].map(q).join(','));
     L.push(['Cash net (money in received - all money out incl. loan repayment)', money(inT - outT - loanM)].map(q).join(','));
   } else {
@@ -4353,6 +4394,11 @@ function matchBankCategory(tx) {
   return builtinBankCategory(tx.name, tx.direction, tx.amountCents);
 }
 function autoCategorizeTx(tx) {
+  // Plaid-pending amounts can still change; count provisionally in
+  // totals, create the real entry only once it posts. Fixed-payment
+  // debits still get ignored below so they never double-count.
+  const nm0 = String(tx.name || '').toUpperCase();
+  if (tx.plaidPending && !(tx.direction === 'out' && (nm0.includes('TRANSPORT FUNDIN') || nm0.includes('METEORE') || nm0.includes('GARRETT')))) return false;
   // Covered by fixed monthly payments (owner, 2026-11-17): the two
   // Transport Funding truck payments (the 1302 one posts under the
   // name Meteore) and the Garrett Freight Solutions trailer rent are
@@ -4389,15 +4435,44 @@ app.post('/api/sync/bank', (req, res) => {
   if (req.get('x-sync-key') !== key) return err(res, 401, 'Bad sync key');
   const list = (req.body && req.body.transactions) || [];
   let added = 0;
+  ensureBankPendingColumns();
   const ins = db.prepare(
-    `INSERT OR IGNORE INTO bank_transactions (plaidTxId, date, name, amountCents, direction, createdAt)
-     VALUES (?, ?, ?, ?, ?, ?)`,
+    `INSERT OR IGNORE INTO bank_transactions (plaidTxId, date, name, amountCents, direction, createdAt, plaidPending, pendingTxId)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
   );
   for (const t of list) {
     if (!t || !t.id || !t.date || !Number.isFinite(Number(t.amountCents))) continue;
-    const r = ins.run(String(t.id), String(t.date).slice(0, 10), String(t.name || '').slice(0, 200),
-      Math.round(Number(t.amountCents)), t.direction === 'in' ? 'in' : 'out', now());
+    const id = String(t.id), date = String(t.date).slice(0, 10);
+    const name = String(t.name || '').slice(0, 200);
+    const amountCents = Math.round(Number(t.amountCents));
+    const direction = t.direction === 'in' ? 'in' : 'out';
+    const isPending = t.pending ? 1 : 0;
+    const pendingTxId = t.pendingTransactionId ? String(t.pendingTransactionId) : null;
+    // A posted transaction replaces its pending twin (Plaid gives
+    // the posted row a new id + pending_transaction_id pointing at
+    // the pending one): flip the same row to posted so the
+    // provisional amount becomes the real entry exactly once.
+    if (!isPending && pendingTxId) {
+      const twin = db.prepare('SELECT * FROM bank_transactions WHERE plaidTxId = ?').get(pendingTxId);
+      if (twin) {
+        db.prepare('UPDATE bank_transactions SET plaidTxId = ?, date = ?, name = ?, amountCents = ?, direction = ?, plaidPending = 0, pendingTxId = ? WHERE id = ?')
+          .run(id, date, name, amountCents, direction, pendingTxId, twin.id);
+        if (twin.entryId) db.prepare('UPDATE cash_entries SET date = ?, amountCents = ? WHERE id = ?').run(date, amountCents, twin.entryId);
+        continue;
+      }
+    }
+    const r = ins.run(id, date, name, amountCents, direction, now(), isPending, pendingTxId);
     if (r.changes) added += 1;
+    else {
+      // Re-sync of a known row: refresh amount/date/pending state
+      // (pending amounts move; a row we saw pending may now post
+      // under the same id). Never touch categorized entry amounts
+      // here except through the pending-twin path above.
+      const cur = db.prepare('SELECT * FROM bank_transactions WHERE plaidTxId = ?').get(id);
+      if (cur && (cur.plaidPending || isPending))
+        db.prepare('UPDATE bank_transactions SET date = ?, name = ?, amountCents = ?, plaidPending = ? WHERE id = ?')
+          .run(date, name, amountCents, isPending, cur.id);
+    }
   }
   const bal = req.body && req.body.balance;
   if (bal && Number.isFinite(Number(bal.currentCents))) {

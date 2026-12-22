@@ -4531,7 +4531,7 @@ async function viewCashflow(main) {
     return opts.map((o) => '<option' + (o === sel ? ' selected' : '') + '>' + o + '</option>').join('');
   };
   const bankRow = (t) => '<div class="cf-row"><div class="cf-row-main"><strong>' + esc(t.name) + '</strong></div>' +
-    '<span class="muted">' + esc(t.date) + '</span>' +
+    '<span class="muted">' + esc(t.date) + (t.plaidPending ? ' · pending at bank' : ' · uncategorized') + '</span>' +
     '<span class="cf-amt ' + (t.direction === 'in' ? 'in' : 'out') + '">' + (t.direction === 'in' ? '+' : '−') + fmtMoney(t.amountCents) + '</span>' +
     '<select id="bankcat-' + t.id + '">' + bankCats(t.direction, t.name) + '</select>' +
     '<button class="btn btn-sm" data-bankcat="' + t.id + '">Categorize</button> ' +
@@ -4549,9 +4549,11 @@ async function viewCashflow(main) {
   const cf6Share = (part, total) => total > 0 ? Math.round((part / total) * 100) + '% of money out' : '';
   const bb = d.bankBalance || null;
   const bbWhen = bb && bb.at ? new Date(bb.at).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : '';
-  const kpiWall = cf6Tile('Revenue booked — ' + monthName, mo.bookedCents != null ? mo.bookedCents : mo.inTotalCents, 'pos', 'Cash received ' + fmtMoney(mo.inTotalCents)) +
-    cf6Tile('Money out — ' + monthName, mo.outTotalCents, 'neg', mo.loanRepaymentCents ? '+ loan repayment ' + fmtMoney(mo.loanRepaymentCents) + ' (cash out, not in profit)' : '') +
-    cf6Tile('Profit — ' + monthName, mo.profitCents, mo.profitCents >= 0 ? 'pos' : 'neg', (mo.bookedCents ? Math.round((mo.profitCents / mo.bookedCents) * 100) + '% of booked revenue · ' : '') + 'cash net ' + fmtMoney(mo.cashProfitCents != null ? mo.cashProfitCents : mo.profitCents)) +
+  const mtd = !!mo.isCurrentMonth;
+  const pendNote = mo.pendingCount ? 'incl. pending bank ' + fmtMoney(mo.pendingOutCents || 0) + ' out' + (mo.pendingInCents ? ' / ' + fmtMoney(mo.pendingInCents) + ' in' : '') + ' (' + mo.pendingCount + ' txns)' : '';
+  const kpiWall = cf6Tile('Revenue booked — ' + monthName, mo.bookedCents != null ? mo.bookedCents : mo.inTotalCents, 'pos', 'Cash received ' + fmtMoney(mo.inTotalCents) + (mtd ? ' · booked incl. loads through month-end' : '')) +
+    cf6Tile('Money out — ' + monthName + (mtd ? ' (to date)' : ''), mo.outTotalCents, 'neg', [pendNote, mo.loanRepaymentCents ? '+ loan repayment ' + fmtMoney(mo.loanRepaymentCents) + ' (cash out, not in profit)' : ''].filter(Boolean).join(' · ')) +
+    cf6Tile('Profit — ' + monthName + (mtd ? ' (month to date)' : ''), mo.profitCents, mo.profitCents >= 0 ? 'pos' : 'neg', (mo.bookedCents ? Math.round((mo.profitCents / mo.bookedCents) * 100) + '% of booked revenue · ' : '') + 'cash net ' + fmtMoney(mo.cashProfitCents != null ? mo.cashProfitCents : mo.profitCents) + (mtd ? ' · expenses through ' + esc(mo.throughDate || 'today') + ', more coming' : '')) +
     (bb ? '<div class="cf6-tile gold"><div class="cf6-lab">Bank — ' + esc(bb.name || 'Bank') + ' ••' + esc(bb.mask || '') + '</div><div class="cf6-val">' + fmtMoney(Number.isFinite(bb.availableCents) ? bb.availableCents : bb.currentCents) + '</div><div class="cf6-sub">Posted ' + fmtMoney(bb.currentCents) + (bbWhen ? ' · ' + esc(bbWhen) : '') + '</div></div>' : cf6Tile('Bank', 0, 'gold', 'Not connected'));
   const outSorted = [...(mo.outGroups || [])].sort((a, b) => b.amountCents - a.amountCents);
   const cf6Donut = (() => {
