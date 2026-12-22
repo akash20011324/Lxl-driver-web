@@ -4386,7 +4386,7 @@ async function viewCashflow(main) {
     '<span>Maintenance <strong>−' + fmtMoney(t.maintCents) + '</strong></span>' +
     '<span>Other <strong>−' + fmtMoney(t.otherCents) + '</strong></span></div>' +
     (t.trips.length ? t.trips.map((trip) => '<div class="cf-row"><div class="cf-row-main"><strong>' + esc(trip.reference) + '</strong></div>' +
-      '<span class="muted">Rate ' + fmtMoney(trip.rateCents) + (trip.miles ? ' · ' + trip.miles + ' mi' : '') + '</span>' +
+      '<span class="muted">' + (trip.rateCents ? 'Rate ' + fmtMoney(trip.rateCents) : 'No rate con yet') + (trip.miles ? ' · ' + trip.miles + ' mi' : '') + '</span>' +
       '<span class="muted">' + (trip.fuelCents != null ? 'Fuel −' + fmtMoney(trip.fuelCents) + ' · Pay −' + fmtMoney(trip.driverPayCents) + (trip.otherCents ? ' · Other −' + fmtMoney(trip.otherCents) : '') : 'Trip expenses −' + fmtMoney(trip.expensesCents)) + '</span>' +
       '<span class="cf-amt ' + (trip.profitCents >= 0 ? 'in' : 'out') + '">' + (trip.profitCents >= 0 ? '+' : '−') + fmtMoney(Math.abs(trip.profitCents)) + '</span></div>').join('')
       : '<p class="empty">No trips with a rate con yet for this truck.</p>') +
@@ -4401,7 +4401,7 @@ async function viewCashflow(main) {
     '<span>Maintenance <strong>−' + fmtMoney(t.maintCents) + '</strong></span>' +
     '<span>Other <strong>−' + fmtMoney(t.otherCents) + '</strong></span></div>' +
     (t.trips.length ? t.trips.map((trip) => '<div class="cf-row"><div class="cf-row-main"><strong>' + esc(trip.reference) + '</strong></div>' +
-      '<span class="muted">Rate ' + fmtMoney(trip.rateCents) + (trip.miles ? ' · ' + trip.miles + ' mi' : '') + '</span>' +
+      '<span class="muted">' + (trip.rateCents ? 'Rate ' + fmtMoney(trip.rateCents) : 'No rate con yet') + (trip.miles ? ' · ' + trip.miles + ' mi' : '') + '</span>' +
       '<span class="muted">' + (trip.fuelCents != null ? 'Fuel −' + fmtMoney(trip.fuelCents) + ' · Pay −' + fmtMoney(trip.driverPayCents) + (trip.otherCents ? ' · Other −' + fmtMoney(trip.otherCents) : '') : 'Trip expenses −' + fmtMoney(trip.expensesCents)) + '</span>' +
       '<span class="cf-amt ' + (trip.profitCents >= 0 ? 'in' : 'out') + '">' + (trip.profitCents >= 0 ? '+' : '−') + fmtMoney(Math.abs(trip.profitCents)) + '</span></div>').join('')
       : '<p class="empty">No trips booked this month for this truck.</p>') +
