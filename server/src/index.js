@@ -3440,10 +3440,23 @@ function cashMergedEntries() {
   // to posted and auto-categorization creates the real entry, so
   // the provisional amount is replaced, never double-counted.
   // Fixed-payment payees are excluded (fixed payments already count).
-  let provisional = [];
+  const provisional = provisionalBankEntries();
+  return { entries, advanceRows, provisional, all: [...entries, ...advances, ...provisional] };
+}
+
+
+// Provisional bank money: every bank_transactions row still in the
+// categorize queue (status='pending' — Plaid-pending AND posted-but-
+// uncategorized alike) counts in Cash Flow totals until it is
+// categorized/ignored. Root-cause note (2026-12-22, second miss):
+// this logic first landed only in cashMergedEntries(), which no
+// aggregate path calls — month/all-time/weekly/CSV all read
+// cashAllEntries(), so the 15 synced pending rows showed in the
+// queue but $0 in totals. Both entry builders now share this.
+function provisionalBankEntries() {
   try {
     ensureBankPendingColumns();
-    provisional = db.prepare("SELECT * FROM bank_transactions WHERE status = 'pending'").all()
+    return db.prepare("SELECT * FROM bank_transactions WHERE status = 'pending'").all()
       .filter((tx) => !(tx.direction === 'out' && /TRANSPORT FUNDIN|METEORE|GARRETT/.test(String(tx.name || '').toUpperCase())))
       .map((tx) => ({
         direction: tx.direction, date: tx.date,
@@ -3452,8 +3465,7 @@ function cashMergedEntries() {
         source: 'bank-pending', pending: true, plaidPending: !!tx.plaidPending,
         bankTxId: tx.id, note: tx.name,
       }));
-  } catch { provisional = []; }
-  return { entries, advanceRows, provisional, all: [...entries, ...advances, ...provisional] };
+  } catch { return []; }
 }
 
 function ensureBankPendingColumns() {
@@ -3481,7 +3493,8 @@ function cashAllEntries() {
     direction: 'out', date: String(a.decidedAt || '').slice(0, 10), category: 'Driver advance',
     amountCents: a.amountCents, truckId: null, loadId: null, driverId: a.driverId,
   }));
-  return { entries, advanceRows, all: [...entries, ...advances] };
+  const provisional = provisionalBankEntries();
+  return { entries, advanceRows, provisional, all: [...entries, ...advances, ...provisional] };
 }
 
 // Per-truck monthly profit: revenue from rate cons booked that month,
