@@ -7627,8 +7627,8 @@ async function extractRateConDetails(fileBuffer, subject) {
       deliveryCity: last ? last.city : null,
       deliveryState: last ? last.state : null,
       deliveryZip: last ? (last.zip || null) : null,
-      pickupDate: f.dates && f.dates.length ? f.dates[0] : null,
-      deliveryDate: f.dates && f.dates.length ? f.dates[f.dates.length - 1] : null,
+      pickupDate: (f.pickupDetail && f.pickupDetail.date) || (f.dates && f.dates.length ? f.dates[0] : null),
+      deliveryDate: (f.deliveryDetail && f.deliveryDetail.date) || (f.dates && f.dates.length ? f.dates[f.dates.length - 1] : null),
     };
   } catch (e) {
     console.error('rate-con auto-detect failed', e);
@@ -10297,7 +10297,16 @@ async function createRateCon({ loadId, reference, pickupState, deliveryState, pi
   const fileHash = fileBuffer ? crypto.createHash('sha256').update(fileBuffer).digest('hex') : null;
   if (fileHash) {
     const dup = db.prepare('SELECT r.*, f.originalFilename, f.mimeType FROM rate_confirmations r LEFT JOIN files f ON f.id = r.fileId WHERE r.fileHash = ?').get(fileHash);
-    if (dup) { const out = serializeRateCon(dup); out.duplicate = true; return out; }
+    if (dup) {
+      // Re-uploading the same RC onto a city-only load still fills its
+      // blank address/time/number fields (owner, 2026-12-22).
+      const targetId = loadId || dup.loadId;
+      if (targetId && fileBuffer) {
+        const target = db.prepare('SELECT * FROM loads WHERE id = ?').get(Number(targetId));
+        if (target) await backfillLoadFromRcFile(target, fileBuffer, subject, { assignDriver: true });
+      }
+      const out = serializeRateCon(dup); out.duplicate = true; return out;
+    }
   }
   // Pick a load and the file is named from the load — no typing. Typed
   // fields still win when given (older clients send them).
@@ -10352,6 +10361,10 @@ async function createRateCon({ loadId, reference, pickupState, deliveryState, pi
     const dup = db.prepare('SELECT r.*, f.originalFilename, f.mimeType FROM rate_confirmations r LEFT JOIN files f ON f.id = r.fileId WHERE r.reference = ? AND r.rateCents = ? AND r.pickupDate = ? AND r.deliveryDate = ?').get(ref, finalRate, pDate, dDate);
     if (dup) { const out = serializeRateCon(dup); out.duplicate = true; return out; }
   }
+  // RC attached to an existing load: fill its blank pickup/delivery
+  // address, facility, number and appointment-time fields from the
+  // document (never overwriting admin corrections).
+  if (load && fileBuffer) load = await backfillLoadFromRcFile(load, fileBuffer, subject, { assignDriver: true });
   let fileId = null;
   if (fileBuffer) {
     // Avoid clobbering an existing file with the same auto-generated name.
@@ -10781,10 +10794,14 @@ function extractRcPlaces(text, subject) {
 // piece is read from the stop's own block in the document (the text
 // immediately around the anchored city match), never from letterhead,
 // and any piece that is not plainly there stays null, never guessed.
-const RC_STREET_AT_RE = /(\d{1,6}\s+(?:[A-Za-z0-9.'-]+\s+){0,4}?(?:STREET|ST|AVENUE|AVE|BOULEVARD|BLVD|ROAD|RD|DRIVE|DR|LANE|LN|COURT|CT|HIGHWAY|HWY|PARKWAY|PKWY|CIRCLE|CIR|PLACE|PL|TRAIL|TRL|WAY|LOOP))\b/y;
+const RC_STREET_AT_RE = /(\d{1,6}\s+(?:[A-Za-z0-9.'-]+\s+){0,4}?(?:STREET|ST|AVENUE|AVE|BOULEVARD|BLVD|ROAD|RD|DRIVE|DR|LANE|LN|COURT|CT|HIGHWAY|HWY|PARKWAY|PKWY|CIRCLE|CIR|PLACE|PL|TRAIL|TRL|WAY|LOOP|PARK|PIKE|ROW|PLAZA|POINT|CENTER|CENTRE|COMMONS|EXPRESSWAY|EXPY|FREEWAY|FWY|SQUARE|SQ)(?:\s+(?:N|S|E|W|NE|NW|SE|SW))?(?:\s+\d{1,4})?(?:\s+(?:SUITE|STE|UNIT|BLDG|#)\s*[A-Za-z0-9-]+)?)\b/iy;
 const RC_STOP_LABEL_RE = /(PICK[\s-]?UP|PICK|STOP\s*\d+|DELIVER(?:Y|ING)?|DROP[\s-]?OFF|ORIGIN|DESTINATION|SHIPPER|RECEIVER|CONSIGNEE|UNLOAD(?:ING)?)/gi;
 function cleanRcFacility(raw) {
-  let s = String(raw || '').replace(/\s+/g, ' ').trim();
+  let s = String(raw || '').replace(/\s+/g, ' ').trim()
+    .replace(/\b\d{1,2}\/\d{1,2}\/\d{2,4}\b/g, ' ')
+    .replace(/\b\d{1,2}:\d{2}\s*(?:AM|PM)?\b/gi, ' ')
+    .replace(/\b\d{1,2}\s*(?:AM|PM)\b/gi, ' ')
+    .replace(/\s+/g, ' ').trim();
   // Strip stacked section labels / stop numbers the window may start
   // with ("Stop 1 - Pick Up", "PICK 1", "Shipper").
   for (let i = 0; i < 4; i++) {
@@ -10794,7 +10811,7 @@ function cleanRcFacility(raw) {
     if (next === s) break;
     s = next;
   }
-  s = s.replace(/[\s,;:\-–—]+$/, '').trim();
+  s = s.replace(/^[\s,;:\-–—]+/, '').replace(/[\s,;:\-–—]+$/, '').trim();
   if (!s || s.length < 2 || s.length > 60) return null;
   if (s.split(' ').length > 7) return null;
   if (/\d{1,2}\/\d{1,2}\//.test(s) || s.includes('@')) return null;
@@ -10843,8 +10860,42 @@ function rcDateTokens(text) {
   while ((m = re2.exec(text))) push(rcNormDate(m[3], months[m[1].slice(0, 3).toLowerCase()], m[2]), m.index, m[0].length);
   return out.sort((a, b) => a.idx - b.idx);
 }
-function extractRcStopDetail(text, place, loadRef, expectedDate, cutIdx) {
-  const out = { street: null, warehouse: null, time: null, number: null };
+function rcParseTimeToken(h, m, ap) {
+  return rcTimeToHHMM(h, m == null ? 0 : m, ap);
+}
+function rcFindStopTime(win, stopDate) {
+  // 1. Anchored to the stop's OWN date: "12/23/2026 Time: 8:00 AM",
+  //    "12/23/2026 @ 14:00", "12/23/2026 7 AM", "12/23/2026 0800".
+  if (stopDate) {
+    for (const tok of rcDateTokens(win)) {
+      if (tok.iso !== stopDate) continue;
+      const tail = win.slice(tok.idx + tok.len, tok.idx + tok.len + 34);
+      let dm = /^[^0-9A-Za-z]{0,4}(?:at\s+|time\s*[:\-]?\s*|appt\.?\s*[:\-]?\s*)?(\d{1,2}):(\d{2})\s*(AM|PM)?/i.exec(tail);
+      if (dm) { const t = rcParseTimeToken(dm[1], dm[2], dm[3]); if (t) return t; }
+      dm = /^[^0-9A-Za-z]{0,4}(?:at\s+|time\s*[:\-]?\s*|appt\.?\s*[:\-]?\s*)?(\d{1,2})\s*(AM|PM)\b/i.exec(tail);
+      if (dm) { const t = rcParseTimeToken(dm[1], 0, dm[2]); if (t) return t; }
+      dm = /^[^0-9A-Za-z]{0,4}(?:at\s+|time\s*[:\-]?\s*)?([01]\d|2[0-3])([0-5]\d)\b/.exec(tail);
+      if (dm) { const t = rcParseTimeToken(dm[1], dm[2], null); if (t) return t; }
+    }
+  }
+  // 2. Behind an appointment/time label: "Appt: 7 AM",
+  //    "Appointment: 13:00", "Pickup Time: 08:00".
+  let tm = /(?:appointment|appt\.?|date\/time|sched(?:uled)?|pickup|delivery|ship(?:ping)?)\s*(?:date\s*)?(?:time\s*)?[:\-]\s*(\d{1,2}):(\d{2})\s*(AM|PM)?/i.exec(win)
+    || /(?:appointment|appt\.?)\s*[:\-]?\s*(\d{1,2})\s*(AM|PM)\b/i.exec(win)
+    || /\btime\s*[:\-]\s*(\d{1,2}):(\d{2})\s*(AM|PM)?/i.exec(win);
+  if (tm) { const t = rcParseTimeToken(tm[1], tm[2] && /^\d+$/.test(tm[2]) ? tm[2] : 0, tm[3] || (tm[2] && /^(AM|PM)$/i.test(tm[2]) ? tm[2] : null)); if (t) return t; }
+  // 3. A stated window's START: "FCFS 0600-1400", "8:00 AM - 12:00 PM".
+  tm = /\b([01]\d|2[0-3])([0-5]\d)\s*[-–]\s*(?:[01]\d|2[0-3])[0-5]\d\b/.exec(win);
+  if (tm) { const t = rcParseTimeToken(tm[1], tm[2], null); if (t) return t; }
+  tm = /\b(\d{1,2}):(\d{2})\s*(AM|PM)?\s*[-–]\s*\d{1,2}:\d{2}\s*(?:AM|PM)?/i.exec(win);
+  if (tm) { const t = rcParseTimeToken(tm[1], tm[2], tm[3]); if (t) return t; }
+  // 4. Any remaining clock time in the stop's own block.
+  tm = /\b(\d{1,2}):(\d{2})\s*(AM|PM)\b/i.exec(win) || /\b([01]\d|2[0-3]):([0-5]\d)\b/.exec(win);
+  if (tm) { const t = rcParseTimeToken(tm[1], tm[2], tm[3]); if (t) return t; }
+  return null;
+}
+function extractRcStopDetail(text, place, loadRef, expectedDate, cutIdx, kind) {
+  const out = { street: null, warehouse: null, time: null, number: null, date: null };
   if (!text || !place || !place.city || !place.state) return out;
   const occ = rcPlaceOccurrences(text, place);
   if (!occ.length) return out;
@@ -10881,74 +10932,65 @@ function extractRcStopDetail(text, place, loadRef, expectedDate, cutIdx) {
     out.street = street;
     // Facility name: the text between the stop's section label and
     // the street number.
-    const before = text.slice(Math.max(0, streetStart - 100), streetStart);
+    const before = text.slice(Math.max(0, streetStart - 140), streetStart);
     RC_STOP_LABEL_RE.lastIndex = 0;
     let lm;
     let labelEnd = -1;
     while ((lm = RC_STOP_LABEL_RE.exec(before))) labelEnd = lm.index + lm[0].length;
     if (labelEnd >= 0) out.warehouse = cleanRcFacility(before.slice(labelEnd));
   }
-  // Appointment time + the stop's reference number sit in the stop
-  // block, just after the address — and never past the OTHER stop's
-  // address, so a close-together delivery block can't leak its time
-  // or number into the pickup (or the reverse).
+  // The stop's own block: from its section label (table layouts print
+  // "Stop 1 - Pick Up 12/23/2026 14:00 <facility> <address> Ref: ..."
+  // with date/time/ref BEFORE the address) through just past its
+  // address, never past the OTHER stop's address. The label search is
+  // kind-specific so the pickup block can't leak into the delivery.
+  const labelRe = kind === 'delivery'
+    ? /\b(DELIVER(?:Y|ING)?|DROP[\s-]?OFF|DESTINATION|CONSIGNEE|RECEIVER|RECEIVING|UNLOAD(?:ING)?|STOP\s*\d+)\b/gi
+    : /\b(PICK[\s-]?UP|PICK|ORIGIN|SHIPPER|SHIP[\s-]?FROM|LOAD(?:ING)?\s+(?:AT|FROM)|STOP\s*\d+)\b/gi;
+  let winStart = chosen;
+  {
+    const before = text.slice(Math.max(0, chosen - 420), chosen);
+    let lm;
+    let last = -1;
+    while ((lm = labelRe.exec(before))) last = lm.index;
+    if (last >= 0) winStart = Math.max(0, chosen - 420) + last;
+  }
   let afterEnd = chosen + 420;
   if (cutIdx && cutIdx > chosen && cutIdx < afterEnd) afterEnd = cutIdx;
-  const after = text.slice(chosen, afterEnd);
-  const afterFull = text.slice(chosen, chosen + 420);
-  // Appointment time, strongest signal first:
-  // 1. Anchored to the stop's OWN date — brokers print the stop as
-  //    "Date: 11/19/2026 Time: 2:00 PM", "11/19/2026 @ 14:00" or
-  //    "11/19/2026 2:00 PM". The time must follow that date within a
-  //    few characters (an optional "Time:"/"Appt:" label between),
-  //    so a neighbouring "Shipping/Receiving Hours: 08:00-16:00"
-  //    range can never win. This search runs on the UNCUT window:
-  //    the anchor date makes the other stop's time unreachable (its
-  //    date differs, or precedes this window), while the cut itself
-  //    can land mid-time when the other stop's city capture starts
-  //    early ("...2:00 PM Consignee Delivery Pendleton, IN").
-  if (expectedDate) {
-    for (const tok of rcDateTokens(afterFull)) {
-      if (tok.iso !== expectedDate) continue;
-      const tail = afterFull.slice(tok.idx + tok.len, tok.idx + tok.len + 30);
-      const dm = /^[^0-9A-Za-z]{0,4}(?:at\s+|time\s*[:\-]?\s*|appt\.?\s*[:\-]?\s*)?(\d{1,2}):(\d{2})\s*(AM|PM)?/i.exec(tail);
-      if (dm) { out.time = rcTimeToHHMM(dm[1], dm[2], dm[3]); break; }
-    }
-  }
-  // 2. Behind an appointment label. A window ("2:00 PM - 3:00 PM",
-  //    "14:00 - 15:00") yields its START — the lazy span lands on
-  //    the first time after the label. FCFS stops print no
-  //    appointment time ("Appointment Time:" left blank) and keep
-  //    the defaults.
-  if (!out.time) {
-    const tm = /(?:appointment|appt\.?|date\/time|sched(?:uled)?)\D{0,30}?(\d{1,2}):(\d{2})\s*(AM|PM)?/i.exec(after)
-      || /\b(?:pickup|delivery)?\s*time\s*[:\-]\s*(\d{1,2}):(\d{2})\s*(AM|PM)?/i.exec(after)
-      || /\d{1,2}\/\d{1,2}\/\d{2,4}\s*@\s*(\d{1,2}):(\d{2})\s*(AM|PM)?/.exec(after);
-    if (tm) out.time = rcTimeToHHMM(tm[1], tm[2], tm[3]);
-  }
+  const win = text.slice(winStart, afterEnd);
+  // The stop's own date, read from its block — this beats the
+  // document's first date, which is often the RC issue/header date
+  // and used to become a wrong pickup date with a default time.
+  const winDates = rcDateTokens(win).map((t) => t.iso);
+  if (winDates.length) out.date = (expectedDate && winDates.includes(expectedDate)) ? expectedDate : winDates[0];
+  out.time = rcFindStopTime(win, out.date || expectedDate);
   const bareRef = loadRef ? String(loadRef).toUpperCase().replace(/^LXL-/, '') : null;
   const numRes = [
-    /\bref(?:erence)?\s*#\s*([A-Z0-9][A-Z0-9-]{2,24})/i,
-    /\b(?:facility|shipper|pickup|delivery|consignee|receiver)\s+ref(?:erence)?\s*(?:#|no\.?|number)\s*:?\s*([A-Z0-9][A-Z0-9-]{2,24})/i,
-    /\bappt(?:ointment)?\s+notes?\s*[:#]\s*([A-Z0-9][A-Z0-9-]{2,24})/i,
-    /\b(?:pickup|delivery)\s*(?:#|no\.?|number)\s*[:#]?\s*([A-Z0-9][A-Z0-9-]{2,24})/i,
+    /\b(?:pickup|delivery|facility|shipper|consignee|receiver|pu|dl)\s*(?:ref(?:erence)?|confirmation|appt(?:ointment)?)?\s*(?:#|no\.?|number|:)\s*:?\s*([A-Z0-9][A-Z0-9-]{2,24})/i,
+    /\b(?:ref(?:erence)?|confirmation|po|appt(?:ointment)?)\s*(?:#|no\.?|number|:)\s*:?\s*([A-Z0-9][A-Z0-9-]{2,24})/i,
   ];
   for (const re of numRes) {
-    const nm = re.exec(after);
-    // A real stop number carries a digit; pure-letter captures are
-    // regex bleed from words like "Reference" itself.
-    if (nm && nm[1] && /\d/.test(nm[1]) && (!bareRef || nm[1].toUpperCase() !== bareRef)) {
-      out.number = nm[1].toUpperCase();
-      break;
+    // Iterate every match: an early label bleed ("Shipper: Delta
+    // Produce") must not block the real "PU Number: 77120" later in
+    // the same block. A real stop number carries a digit; the load's
+    // own number is not a pickup/delivery number.
+    const gre = new RegExp(re.source, 'gi');
+    let nm;
+    while ((nm = gre.exec(win))) {
+      if (nm[1] && /\d/.test(nm[1]) && (!bareRef || nm[1].toUpperCase() !== bareRef)) {
+        out.number = nm[1].toUpperCase();
+        break;
+      }
     }
+    if (out.number) break;
   }
   return out;
 }
 // The load fields an RC's stop blocks provide: full street address
 // when the document prints one (else city/state/ZIP, as before), the
-// facility name, the stop's reference number, and its appointment
-// time (else the long-standing 09:00 pickup / 17:00 delivery
-// defaults).
+// facility name, the stop's reference number, its date and its
+// appointment time (else the long-standing 09:00 pickup / 17:00
+// delivery defaults).
 function rcStopLoadFields(f) {
   const p = f.places[0];
   const d = f.places[f.places.length - 1];
@@ -10961,11 +11003,15 @@ function rcStopLoadFields(f) {
     pickupLocation: loc(p, pd),
     pickupWarehouse: pd.warehouse || null,
     pickupNumber: pd.number || null,
+    pickupDate: pd.date || null,
     pickupTime: pd.time || '09:00',
+    pickupHasTime: !!pd.time,
     deliveryLocation: loc(d, dd),
     deliveryWarehouse: dd.warehouse || null,
     deliveryNumber: dd.number || null,
+    deliveryDate: dd.date || null,
     deliveryTime: dd.time || '17:00',
+    deliveryHasTime: !!dd.time,
   };
 }
 
@@ -11012,8 +11058,8 @@ function extractRcLoadFields(text, subject) {
   let deliveryDetail = null;
   if (text && places.length >= 2) {
     const dOcc = rcPlaceOccurrences(text, places[places.length - 1]);
-    pickupDetail = extractRcStopDetail(text, places[0], loadRef, dates[0], dOcc.length ? dOcc[0] : 0);
-    deliveryDetail = extractRcStopDetail(text, places[places.length - 1], loadRef, dates[dates.length - 1] || dates[0], 0);
+    pickupDetail = extractRcStopDetail(text, places[0], loadRef, dates[0], dOcc.length ? dOcc[0] : 0, 'pickup');
+    deliveryDetail = extractRcStopDetail(text, places[places.length - 1], loadRef, dates[dates.length - 1] || dates[0], 0, 'delivery');
   }
   return {
     lxlRef: lxl ? 'LXL-' + lxl[1] : null,
@@ -11026,6 +11072,127 @@ function extractRcLoadFields(text, subject) {
     pickupDetail,
     deliveryDetail,
   };
+}
+
+// Fill a load's BLANK stop fields from its rate confirmation (owner,
+// 2026-12-22: an RC-created/assigned load must show pickup address,
+// time, pickup number and everything — not city-to-city). Used when
+// an RC attaches to an existing load and by the one-time boot
+// backfill for loads created before the parser read full addresses.
+// Never overwrites an admin correction: warehouse/number only fill
+// when empty, a city-only location only upgrades when the RC street
+// is in that same city, and an appointment time only replaces the
+// 09:00/17:00 creation defaults (same date) with the RC's real time.
+function backfillLoadFieldsFromRc(load, f, broker, { assignDriver = false } = {}) {
+  if (!load || !f || !f.places || f.places.length < 2) return load;
+  const sf = rcStopLoadFields(f);
+  const upd = {};
+  const blank = (v) => v == null || String(v).trim() === '';
+  const stop = (place, loc, warehouse, number, curLoc, curWarehouse, curNumber, curAt, date, time, hasTime, defaultTime, prefix) => {
+    const sameCity = curLoc && place && String(curLoc).toUpperCase().includes(String(place.city).toUpperCase());
+    if (sameCity) {
+      if (blank(curWarehouse) && warehouse) upd[prefix + 'Warehouse'] = warehouse;
+      if (blank(curNumber) && number) upd[prefix + 'Number'] = number;
+      // City-only location (no street number) + RC street in same city.
+      if (!/^\d/.test(String(curLoc).trim()) && /^\d/.test(String(loc || '').trim())) upd[prefix + 'Location'] = loc;
+    }
+    const curDate = curAt && validDatePart(curAt) ? String(curAt).slice(0, 10) : null;
+    const curTime = curAt && String(curAt).length >= 16 ? String(curAt).slice(11, 16) : null;
+    if (!curDate && date) upd[prefix + 'At'] = `${date}T${time}:00`;
+    else if (hasTime && curTime === defaultTime && time !== defaultTime && (!date || date === curDate))
+      upd[prefix + 'At'] = `${curDate}T${time}:00`;
+  };
+  stop(f.places[0], sf.pickupLocation, sf.pickupWarehouse, sf.pickupNumber,
+    load.pickupLocation, load.pickupWarehouse, load.pickupNumber, load.pickupAt,
+    sf.pickupDate, sf.pickupTime, sf.pickupHasTime, '09:00', 'pickup');
+  stop(f.places[f.places.length - 1], sf.deliveryLocation, sf.deliveryWarehouse, sf.deliveryNumber,
+    load.deliveryLocation, load.deliveryWarehouse, load.deliveryNumber, load.deliveryAt,
+    sf.deliveryDate, sf.deliveryTime, sf.deliveryHasTime, '17:00', 'delivery');
+  if (broker && !isCarrierName(broker)) {
+    const notes = String(load.notes || '').trim();
+    if (!notes) upd.notes = 'Broker: ' + broker;
+    else if (/^(Created from a rate confirmation|Imported from a rate confirmation email)$/.test(notes))
+      upd.notes = notes + '\nBroker: ' + broker;
+  }
+  let assignedDriverId = null;
+  if (assignDriver && !load.driverId && load.status === 'active') {
+    assignedDriverId = resolveImportedDriverId(f);
+    if (assignedDriverId) upd.driverId = assignedDriverId;
+  }
+  const keys = Object.keys(upd);
+  if (!keys.length) return load;
+  if (upd.pickupLocation) { upd.pickupLat = null; upd.pickupLng = null; }
+  if (upd.deliveryLocation) { upd.deliveryLat = null; upd.deliveryLng = null; }
+  if (upd.pickupLocation || upd.deliveryLocation) upd.miles = null;
+  const allKeys = Object.keys(upd);
+  try {
+    db.prepare(`UPDATE loads SET ${allKeys.map((k) => k + ' = ?').join(', ')} WHERE id = ?`)
+      .run(...allKeys.map((k) => upd[k]), load.id);
+  } catch (e) {
+    // Older DBs may lack a coords/miles column — retry without them.
+    const core = allKeys.filter((k) => !/Lat|Lng|miles/.test(k));
+    if (!core.length) throw e;
+    db.prepare(`UPDATE loads SET ${core.map((k) => k + ' = ?').join(', ')} WHERE id = ?`)
+      .run(...core.map((k) => upd[k]), load.id);
+  }
+  const fresh = db.prepare('SELECT * FROM loads WHERE id = ?').get(load.id);
+  if (upd.pickupLocation) void ensurePickupCoords(fresh);
+  if (upd.deliveryLocation) void ensureDeliveryCoords(fresh);
+  if (upd.pickupLocation || upd.deliveryLocation) void ensureLoadMiles(fresh);
+  if (assignedDriverId) {
+    notifyDriver(db, assignedDriverId, 'load_assigned', 'New load assigned',
+      `Load ${fresh.reference}: ${fresh.pickupLocation} → ${fresh.deliveryLocation}.`).catch(() => {});
+  }
+  return fresh;
+}
+async function backfillLoadFromRcFile(load, fileBuffer, subject, opts) {
+  if (!load || !fileBuffer) return load;
+  try {
+    const text = await extractFileText(fileBuffer);
+    if (!text || text.trim().length < 40) return load;
+    const f = extractRcLoadFields(text, subject || '');
+    return backfillLoadFieldsFromRc(load, f, detectBroker(text, subject), opts);
+  } catch (e) {
+    console.error('rc load backfill failed', load.reference, e && e.message);
+    return load;
+  }
+}
+// One-time boot backfill (2026-12-22): loads created city-to-city
+// before the parser read title-case street addresses get their blank
+// facility/street/number/time fields filled from the RC already on
+// file — no re-upload needed. Blank-only, same guard as attach-time.
+async function backfillRcLoadDetails() {
+  try {
+    db.prepare('CREATE TABLE IF NOT EXISTS one_off_jobs (name TEXT PRIMARY KEY, doneAt TEXT)').run();
+    if (db.prepare('SELECT name FROM one_off_jobs WHERE name = ?').get('rc-load-details-backfill-2026-12-22')) return;
+    const rows = db.prepare(
+      `SELECT r.id AS rcId, r.loadId, f.storedFilename FROM rate_confirmations r
+       JOIN loads l ON l.id = r.loadId
+       LEFT JOIN files f ON f.id = r.fileId
+       WHERE f.storedFilename IS NOT NULL AND l.status != 'cancelled'
+         AND (l.pickupWarehouse IS NULL OR l.pickupNumber IS NULL
+              OR l.deliveryWarehouse IS NULL OR l.deliveryNumber IS NULL
+              OR l.pickupLocation NOT GLOB '[0-9]*' OR l.deliveryLocation NOT GLOB '[0-9]*')
+       ORDER BY l.id DESC, r.id DESC`,
+    ).all();
+    const seen = new Set();
+    let filled = 0;
+    for (const row of rows) {
+      if (seen.has(row.loadId)) continue;
+      seen.add(row.loadId);
+      try {
+        const load = db.prepare('SELECT * FROM loads WHERE id = ?').get(row.loadId);
+        if (!load) continue;
+        const buf = fs.readFileSync(path.join(UPLOADS_DIR, row.storedFilename));
+        const before = JSON.stringify([load.pickupLocation, load.pickupWarehouse, load.pickupNumber, load.pickupAt, load.deliveryLocation, load.deliveryWarehouse, load.deliveryNumber, load.deliveryAt]);
+        const after = await backfillLoadFromRcFile(load, buf, '');
+        const afterJson = JSON.stringify([after.pickupLocation, after.pickupWarehouse, after.pickupNumber, after.pickupAt, after.deliveryLocation, after.deliveryWarehouse, after.deliveryNumber, after.deliveryAt]);
+        if (afterJson !== before) { filled += 1; console.log('rc-load-details-backfill: filled', after.reference); }
+      } catch (e) { console.error('rc-load-details-backfill row failed', row.rcId, e && e.message); }
+    }
+    console.log(`rc-load-details-backfill: checked ${seen.size} loads, filled ${filled}`);
+    db.prepare('INSERT INTO one_off_jobs (name, doneAt) VALUES (?, ?)').run('rc-load-details-backfill-2026-12-22', new Date().toISOString());
+  } catch (e) { console.error('rc-load-details-backfill failed', e); }
 }
 function resolveImportedDriverId(f) {
   if (f.driverHint) {
@@ -11353,15 +11520,16 @@ async function runRcImportStep(rawState, { resumeSaved = false } = {}) {
               if (!load && f.loadRef) load = db.prepare('SELECT * FROM loads WHERE reference = ?').get(f.loadRef);
               if (!load && (f.lxlRef || f.loadRef) && f.places.length >= 2 && f.dates.length >= 1) {
                 const driverId = resolveImportedDriverId(f);
-                const pDate = f.dates[0];
-                const dDate = f.dates[f.dates.length - 1] || f.dates[0];
                 const sf = rcStopLoadFields(f);
+                const pDate = sf.pickupDate || f.dates[0];
+                const dDate = sf.deliveryDate || f.dates[f.dates.length - 1] || f.dates[0];
+                const brokerName = detectBroker(text, subject);
                 const id = db.prepare(
                   "INSERT INTO loads (reference, driverId, pickupLocation, pickupWarehouse, pickupAt, pickupTimezone, pickupNumber, deliveryLocation, deliveryWarehouse, deliveryAt, deliveryTimezone, deliveryNumber, notes, status, completedAt, createdAt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'completed', ?, ?)",
                 ).run(lxlLoadRef(f.lxlRef || f.loadRef), driverId,
                   sf.pickupLocation, sf.pickupWarehouse, `${pDate}T${sf.pickupTime}:00`, 'America/Indiana/Indianapolis', sf.pickupNumber,
                   sf.deliveryLocation, sf.deliveryWarehouse, `${dDate}T${sf.deliveryTime}:00`, 'America/Indiana/Indianapolis', sf.deliveryNumber,
-                  'Imported from a rate confirmation email', `${dDate}T${sf.deliveryTime}:00`, now()).lastInsertRowid;
+                  'Imported from a rate confirmation email' + (brokerName && !isCarrierName(brokerName) ? '\nBroker: ' + brokerName : ''), `${dDate}T${sf.deliveryTime}:00`, now()).lastInsertRowid;
                 load = db.prepare('SELECT * FROM loads WHERE id = ?').get(id);
                 counts.loadsCreated += 1;
                 if (!driverId) {
@@ -11380,6 +11548,7 @@ async function runRcImportStep(rawState, { resumeSaved = false } = {}) {
                 }
               }
               if (load) {
+                load = backfillLoadFieldsFromRc(load, f, detectBroker(text, subject), { assignDriver: true });
                 if (db.prepare('SELECT id FROM rate_confirmations WHERE loadId = ?').get(load.id)) { counts.alreadyHave += 1; break; }
                 const row = await createRateCon({ loadId: load.id, fileBuffer, fileName: att.name || 'rate-confirmation.pdf', mimeType: att.contentType || 'application/pdf', subject });
                 if (row.duplicate) counts.alreadyHave += 1;
@@ -11566,7 +11735,13 @@ function maybeRunDailyRcImport() {
 async function findOrCreateLoadFromRc(fileBuffer, subject, routeOverride, fileName, { manual = false } = {}) {
   const fileHash = crypto.createHash('sha256').update(fileBuffer).digest('hex');
   const dup = db.prepare('SELECT * FROM rate_confirmations WHERE fileHash = ?').get(fileHash);
-  if (dup) return { duplicateRc: dup };
+  if (dup) {
+    if (dup.loadId) {
+      const dupLoad = db.prepare('SELECT * FROM loads WHERE id = ?').get(dup.loadId);
+      if (dupLoad) await backfillLoadFromRcFile(dupLoad, fileBuffer, subject, { assignDriver: true });
+    }
+    return { duplicateRc: dup };
+  }
   // Portal-deleted paperwork (owner, 2026-12-01) never recreates
   // its load — see the tombstone block at the load-delete route.
   // Manual admin upload (owner, 2026-12-04): the owner's own
@@ -11616,18 +11791,24 @@ async function findOrCreateLoadFromRc(fileBuffer, subject, routeOverride, fileNa
   }
   let load = db.prepare('SELECT * FROM loads WHERE reference = ?').get(ref);
   if (!load && f.loadRef) load = db.prepare('SELECT * FROM loads WHERE reference = ?').get(f.loadRef);
-  if (load) return { load, created: false };
+  if (load) {
+    // Existing (often city-only) load: fill blank address/facility/
+    // number/time from this RC and auto-assign if it names a driver.
+    load = backfillLoadFieldsFromRc(load, f, detectBroker(text, subject), { assignDriver: true });
+    return { load, created: false, unassigned: !load.driverId };
+  }
   if (f.places.length < 2 || f.dates.length < 1)
     throw Object.assign(new Error(`Load ${ref} is new, but its pickup/delivery cities or dates could not be read from the rate confirmation — add the load manually, then attach this RC to it.`), { status: 400 });
   const driverId = resolveImportedDriverId(f);
-  const pDate = f.dates[0];
-  const dDate = f.dates[f.dates.length - 1] || f.dates[0];
   const sf = rcStopLoadFields(f);
+  const pDate = sf.pickupDate || f.dates[0];
+  const dDate = sf.deliveryDate || f.dates[f.dates.length - 1] || f.dates[0];
+  const brokerName = detectBroker(text, subject);
   const id = db.prepare(
     "INSERT INTO loads (reference, driverId, pickupLocation, pickupWarehouse, pickupAt, pickupTimezone, pickupNumber, deliveryLocation, deliveryWarehouse, deliveryAt, deliveryTimezone, deliveryNumber, notes, status, createdAt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)",
   ).run(ref, driverId, sf.pickupLocation, sf.pickupWarehouse, `${pDate}T${sf.pickupTime}:00`, 'America/Indiana/Indianapolis', sf.pickupNumber,
     sf.deliveryLocation, sf.deliveryWarehouse, `${dDate}T${sf.deliveryTime}:00`, 'America/Indiana/Indianapolis', sf.deliveryNumber,
-    'Created from a rate confirmation', now()).lastInsertRowid;
+    'Created from a rate confirmation' + (brokerName && !isCarrierName(brokerName) ? '\nBroker: ' + brokerName : ''), now()).lastInsertRowid;
   load = db.prepare('SELECT * FROM loads WHERE id = ?').get(id);
   // Start the road-miles fill at creation (2026-12-10), same as the
   // admin Add Load path — an RC-created load otherwise waits for a
@@ -13165,6 +13346,7 @@ const PORT = Number(process.env.PORT || 3000);
 app.listen(PORT, () => {
   console.log(`LXL Driver API listening on http://localhost:${PORT} (data: ${DATA_DIR})`);
   backfillRateConDetails();
+  void backfillRcLoadDetails();
   repairImportedLoadData();
   refileRepairsReceipt20261201();
   // Relay fuel-transaction sync: once on boot, then every 30 minutes.
