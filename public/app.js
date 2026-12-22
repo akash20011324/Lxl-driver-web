@@ -186,7 +186,20 @@ async function api(path, opts) {
   if (state.token) headers['Authorization'] = 'Bearer ' + state.token;
   const isForm = opts.body instanceof FormData;
   if (!isForm) headers['Content-Type'] = 'application/json';
-  const res = await fetch(path, Object.assign({}, opts, { headers }));
+  // A hung request must not leave a view on Loading… forever
+  // (Cash Flow Prev week, 2026-12-22): abort after 30s, caller shows
+  // an error with retry.
+  let res;
+  const ctrl = typeof AbortController !== 'undefined' && !opts.signal ? new AbortController() : null;
+  const timer = ctrl ? setTimeout(() => ctrl.abort(), opts.timeoutMs || 30000) : null;
+  try {
+    res = await fetch(path, Object.assign({}, opts, { headers, signal: opts.signal || (ctrl && ctrl.signal) }));
+  } catch (e) {
+    if (timer) clearTimeout(timer);
+    if (e && e.name === 'AbortError') throw new Error('That took too long — check your connection and try again.');
+    throw e;
+  }
+  if (timer) clearTimeout(timer);
   let data = null;
   const ct = res.headers.get('content-type') || '';
   if (ct.indexOf('application/json') !== -1) data = await res.json().catch(() => null);
@@ -1215,7 +1228,9 @@ function renderAdminSidebar(pendingRequests) {
   });
 }
 
+let renderSeq = 0;
 async function renderAdminView(view) {
+  const seq = ++renderSeq;
   state.adminView = view;
   try {
     localStorage.setItem('lxl_admin_view', view);
@@ -1292,7 +1307,13 @@ async function renderAdminView(view) {
     else if (view === 'factoring') await viewFactoring(main);
     else if (view === 'maintenance') await viewMaintenance(main);
     else if (view === 'cashflow') await viewCashflow(main);
-  } catch (e) { main.innerHTML = '<p class="empty">Could not load this view.</p>'; showError(e); }
+  } catch (e) {
+    if (seq !== renderSeq) return; // a newer navigation already won
+    main.innerHTML = '<p class="empty">Could not load this view. ' + esc(e && e.message ? e.message : '') + '</p><p><button class="btn-ghost btn-sm" id="viewRetry">Retry</button></p>';
+    const rb = main.querySelector('#viewRetry');
+    if (rb) rb.addEventListener('click', () => renderAdminView(view));
+    showError(e);
+  }
 }
 
 /* ---------- Silent live refresh (owner, 2026-11-23) ----------
@@ -4358,20 +4379,27 @@ async function cfDownloadDiagnostic() {
   } catch (e) { toast('Could not download the diagnostic.', 'err'); }
 }
 
+let cfNavBusy = false;
 function cfShiftWeek(delta) {
+  if (cfNavBusy) return; // double-tap must not queue stale renders
+  cfNavBusy = true;
+  document.querySelectorAll('#cfWeekPrev, #cfWeekNext, #cfMonthPrev, #cfMonthNext').forEach((b) => { b.disabled = true; b.textContent = 'Loading…'; });
   const base = cfWeekKey || new Date().toISOString().slice(0, 10);
   const dt = new Date(base + 'T12:00:00');
   dt.setDate(dt.getDate() + delta * 7);
   cfWeekKey = dt.toISOString().slice(0, 10);
-  renderAdminView('cashflow');
+  Promise.resolve(renderAdminView('cashflow')).finally(() => { cfNavBusy = false; });
 }
 
 function cfShiftMonth(delta) {
+  if (cfNavBusy) return;
+  cfNavBusy = true;
+  document.querySelectorAll('#cfWeekPrev, #cfWeekNext, #cfMonthPrev, #cfMonthNext').forEach((b) => { b.disabled = true; b.textContent = 'Loading…'; });
   const base = cfMonthKey || new Date().toISOString().slice(0, 7);
   const dt = new Date(base + '-15T12:00:00');
   dt.setMonth(dt.getMonth() + delta);
   cfMonthKey = dt.toISOString().slice(0, 7);
-  renderAdminView('cashflow');
+  Promise.resolve(renderAdminView('cashflow')).finally(() => { cfNavBusy = false; });
 }
 
 async function viewCashflow(main) {

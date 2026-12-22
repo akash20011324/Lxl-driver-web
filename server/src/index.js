@@ -3679,17 +3679,21 @@ admin.get('/cashflow', async (req, res) => {
   // load still missing them (cached on the load afterwards).
   try {
     const needMiles = db.prepare("SELECT * FROM loads WHERE miles IS NULL AND status != 'cancelled' ORDER BY id DESC LIMIT 12").all();
-    for (const l of needMiles) { try { await ensureLoadMiles(l); } catch { /* best effort */ } }
+    // Best-effort backfill must not hold the page hostage: routing
+    // lookups run in the background, miles land on a later refresh.
+    for (const l of needMiles) void ensureLoadMiles(l).catch(() => {});
   } catch { /* miles column may not exist yet */ }
   const monthParam = /^\d{4}-\d{2}$/.test(req.query.month || '') ? req.query.month : new Date().toISOString().slice(0, 7);
   // Deadhead legs (delivery -> next pickup) count in driver miles and
   // pay everywhere Trucks profit is shown (owner, 2026-11-19). The
   // routing lookups are async, so both maps are built once here and
   // handed to the synchronous profit builders below.
-  const deadheadMonthMap = await monthDeadheadByDriver(monthParam);
   const week = weekRange(req.query.week);
-  const deadheadWeekMap = await rangeDeadheadByDriver(week);
-  const deadheadAllTimeMap = await allTimeDeadheadByDriver();
+  const [deadheadMonthMap, deadheadWeekMap, deadheadAllTimeMap] = await Promise.all([
+    monthDeadheadByDriver(monthParam),
+    rangeDeadheadByDriver(week),
+    allTimeDeadheadByDriver(),
+  ]);
   const rcTotal = bookedRateCents();
   const entryRows = db.prepare(
     `SELECT e.*, t.unitNumber AS truckUnit FROM cash_entries e
@@ -5986,15 +5990,27 @@ function loadsInPickupOrder(driverId, { month = null, statuses = ['completed'] }
 // A leg whose route cannot be resolved comes back with miles: null —
 // the statement lists it openly instead of hiding it, and totals
 // count it as 0.
-async function deadheadLegsFor(orderedLoads) {
-  const legs = [];
+async function deadheadLegsFor(orderedLoads, onlyToLoad) {
+  // Legs in parallel (bounded): each uncached leg can take seconds of
+  // geocode/route lookups, and Cash Flow awaited them one by one for
+  // month + week + all-time — Prev week sat on Loading… (2026-12-22).
+  // onlyToLoad optionally restricts to legs a period actually counts.
+  const pairs = [];
   for (let i = 0; i + 1 < orderedLoads.length; i++) {
     const fromLoad = orderedLoads[i];
     const toLoad = orderedLoads[i + 1];
-    const miles = await ensureDeadheadMiles(fromLoad, toLoad);
-    legs.push({ fromLoad, toLoad, miles });
+    if (onlyToLoad && !onlyToLoad(toLoad)) continue;
+    pairs.push({ fromLoad, toLoad, miles: null });
   }
-  return legs;
+  let next = 0;
+  const worker = async () => {
+    while (next < pairs.length) {
+      const leg = pairs[next++];
+      leg.miles = await ensureDeadheadMiles(leg.fromLoad, leg.toLoad);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(6, pairs.length) }, worker));
+  return pairs;
 }
 
 const sumLegMiles = (legs) => Math.round(legs.reduce((s, l) => s + (l.miles || 0), 0) * 10) / 10;
@@ -6011,13 +6027,15 @@ async function rangeDeadheadByDriver(range) {
   const dateCol = byDelivery ? 'deliveryAt' : 'pickupAt';
   const loOp = byDelivery ? '>' : '>=';
   const driverIds = db.prepare(`SELECT DISTINCT driverId FROM loads WHERE driverId IS NOT NULL AND status != 'cancelled' AND substr(${dateCol}, 1, 10) ${loOp} ? AND substr(${dateCol}, 1, 10) <= ?`).all(range.start, range.end).map((r) => r.driverId);
-  for (const driverId of driverIds) {
+  const inRange = (load) => { const d = String((byDelivery ? load.deliveryAt : load.pickupAt) || '').slice(0, 10); return byDelivery ? (d > range.start && d <= range.end) : (d >= range.start && d <= range.end); };
+  await Promise.all(driverIds.map(async (driverId) => {
     const loads = loadsInPickupOrder(driverId, { statuses: ['active', 'completed'] });
-    const legs = await deadheadLegsFor(loads);
     // Weekly: the leg into a load delivered in the Mon-Mon week counts
-    // with that load; monthly: leg into a pickup in the month.
-    out.set(driverId, sumLegMiles(legs.filter((leg) => { const d = String((byDelivery ? leg.toLoad.deliveryAt : leg.toLoad.pickupAt) || '').slice(0, 10); return byDelivery ? (d > range.start && d <= range.end) : (d >= range.start && d <= range.end); })));
-  }
+    // with that load; monthly: leg into a pickup in the month. Only
+    // those legs are routed — not the driver's whole history.
+    const legs = await deadheadLegsFor(loads, inRange);
+    out.set(driverId, sumLegMiles(legs));
+  }));
   return out;
 }
 
@@ -6029,10 +6047,10 @@ async function monthDeadheadByDriver(monthParam) {
 async function allTimeDeadheadByDriver() {
   const out = new Map();
   const driverIds = db.prepare("SELECT DISTINCT driverId FROM loads WHERE driverId IS NOT NULL AND status != 'cancelled'").all().map((r) => r.driverId);
-  for (const driverId of driverIds) {
+  await Promise.all(driverIds.map(async (driverId) => {
     const loads = loadsInPickupOrder(driverId, { statuses: ['active', 'completed'] });
     out.set(driverId, sumLegMiles(await deadheadLegsFor(loads)));
-  }
+  }));
   return out;
 }
 
