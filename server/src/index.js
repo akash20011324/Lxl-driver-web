@@ -3472,18 +3472,18 @@ const RC_RATE_JOIN = `LEFT JOIN rate_confirmations rc ON rc.id = (
     AND (r.loadId = l.id OR (r.loadId IS NULL AND r.reference = l.reference))
   ORDER BY r.id DESC LIMIT 1)`;
 
-// Every non-cancelled load for a driver (optionally one pickup month)
+// Every non-cancelled load for a driver (optionally one pickup date range)
 // with its booked rate (0 when no rate con prices it yet). This is
 // THE load set for Trucks revenue/fuel/trips — identical to the
 // Loads count set, active loads included (owner, 2026-12-22: 1302's
 // December revenue was missing his active loads).
-function truckTripsFor(driverId, monthParam) {
-  const monthSql = monthParam ? ' AND substr(l.pickupAt, 1, 7) = ?' : '';
-  const args = monthParam ? [driverId, monthParam] : [driverId];
+function truckTripsFor(driverId, range) {
+  const rangeSql = range ? ' AND substr(l.pickupAt, 1, 10) >= ? AND substr(l.pickupAt, 1, 10) <= ?' : '';
+  const args = range ? [driverId, range.start, range.end] : [driverId];
   return db.prepare(
     `SELECT l.id AS loadId, l.reference AS reference, COALESCE(rc.rateCents, 0) AS rateCents, l.miles AS miles
      FROM loads l ${RC_RATE_JOIN}
-     WHERE l.driverId = ? AND l.status != 'cancelled'${monthSql} ORDER BY l.id DESC`,
+     WHERE l.driverId = ? AND l.status != 'cancelled'${rangeSql} ORDER BY l.id DESC`,
   ).all(...args).map((trip) => {
     const parts = tripProfitParts(trip);
     return { loadId: trip.loadId, reference: trip.reference, rateCents: trip.rateCents, miles: trip.miles > 0 ? trip.miles : null, fuelCents: parts.fuelCents, driverPayCents: parts.driverPayCents, otherCents: parts.otherCents, expensesCents: parts.expensesCents, profitCents: trip.rateCents - parts.expensesCents };
@@ -3505,42 +3505,74 @@ function bookedRateCents() {
 // load-tagged cost must not vanish from the truck total just because
 // nobody also tagged the truck). Load-tagged entries follow their
 // load's month; truck-only entries follow their own date.
-function truckCostCents(entries, truckId, loadIds, monthParam, cats, exclude) {
+function truckCostCents(entries, truckId, loadIds, range, cats, exclude) {
   return entries.filter((e) => {
     if (e.direction !== 'out') return false;
     if (cats ? !cats.includes(e.category) : exclude(e.category)) return false;
     if (e.loadId != null && loadIds.has(e.loadId)) return true;
     if (e.truckId !== truckId) return false;
-    return !monthParam || (e.date || '').startsWith(monthParam);
+    return !range || ((e.date || '') >= range.start && (e.date || '') <= range.end);
   }).reduce((sum, e) => sum + e.amountCents, 0);
 }
 
-function truckMonthlyFor(monthParam, entries, advanceRows, deadheadByDriver) {
+// Month (YYYY-MM) as an inclusive pickup-date range.
+function monthRange(monthParam) {
+  const y = Number(monthParam.slice(0, 4)); const m = Number(monthParam.slice(5, 7));
+  const last = new Date(Date.UTC(y, m, 0)).getUTCDate();
+  return { start: monthParam + '-01', end: monthParam + '-' + String(last).padStart(2, '0') };
+}
+
+// Week (owner, 2026-12-22): Monday-Sunday, default the current week
+// (Eastern date). Any date in the week normalizes to its Monday.
+function weekRange(weekParam) {
+  let base;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(weekParam || '')) {
+    base = new Date(weekParam + 'T12:00:00Z');
+    if (Number.isNaN(base.getTime())) base = null;
+  }
+  if (!base) {
+    const todayEt = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+    base = new Date(todayEt + 'T12:00:00Z');
+  }
+  const dow = (base.getUTCDay() + 6) % 7; // Monday = 0
+  const monday = new Date(base); monday.setUTCDate(monday.getUTCDate() - dow);
+  const sunday = new Date(monday); sunday.setUTCDate(sunday.getUTCDate() + 6);
+  return { start: monday.toISOString().slice(0, 10), end: sunday.toISOString().slice(0, 10) };
+}
+
+// Per-truck profit for one pickup-date range (a month or a Mon-Sun
+// week) — identical definitions either way (owner, 2026-12-22:
+// weekly spot like the monthly, 2-3 loads a week).
+function truckRangeFor(range, entries, deadheadByDriver) {
   const truckRows = db.prepare('SELECT * FROM trucks ORDER BY unitNumber').all();
-  const loadsInMonth = truckRows.map((t) => (t.driverId ? db.prepare("SELECT COUNT(*) AS n FROM loads WHERE driverId = ? AND status != 'cancelled' AND substr(pickupAt, 1, 7) = ?").get(t.driverId, monthParam).n : 0));
-  const totalLoadsMonth = loadsInMonth.reduce((s, n) => s + n, 0);
+  const loadsInPeriod = truckRows.map((t) => (t.driverId ? db.prepare("SELECT COUNT(*) AS n FROM loads WHERE driverId = ? AND status != 'cancelled' AND substr(pickupAt, 1, 10) >= ? AND substr(pickupAt, 1, 10) <= ?").get(t.driverId, range.start, range.end).n : 0));
   const trucks = truckRows.map((t, ti) => {
-    const trips = t.driverId ? truckTripsFor(t.driverId, monthParam) : [];
+    const trips = t.driverId ? truckTripsFor(t.driverId, range) : [];
     const loadIds = new Set(trips.map((x) => x.loadId));
     const revenueCents = trips.reduce((s, x) => s + x.rateCents, 0);
-    const unattachedFuelCents = t.driverId ? db.prepare("SELECT COALESCE(SUM(amountCents), 0) AS s FROM documents WHERE kind = 'fuel_receipt' AND loadId IS NULL AND driverId = ? AND substr(createdAt, 1, 7) = ?").get(t.driverId, monthParam).s : 0;
+    const unattachedFuelCents = t.driverId ? db.prepare("SELECT COALESCE(SUM(amountCents), 0) AS s FROM documents WHERE kind = 'fuel_receipt' AND loadId IS NULL AND driverId = ? AND substr(createdAt, 1, 10) >= ? AND substr(createdAt, 1, 10) <= ?").get(t.driverId, range.start, range.end).s : 0;
     const fuelCents = trips.reduce((s, x) => s + x.fuelCents, 0) + unattachedFuelCents;
-    // Driver pay is for ALL the loads the driver did this month
+    // Driver pay is for ALL the loads the driver did in the period
     // (owner, 2026-11-17) — not only the ones with a rate con — so it
-    // is summed over every load on the loads table for the month.
-    const monthLoadMiles = t.driverId ? db.prepare("SELECT COALESCE(SUM(miles), 0) AS s FROM loads WHERE driverId = ? AND status != 'cancelled' AND miles > 0 AND substr(pickupAt, 1, 7) = ?").get(t.driverId, monthParam).s : 0;
-    // Deadhead legs between the month's loads count in the driver's
+    // is summed over every load on the loads table for the period.
+    const periodLoadMiles = t.driverId ? db.prepare("SELECT COALESCE(SUM(miles), 0) AS s FROM loads WHERE driverId = ? AND status != 'cancelled' AND miles > 0 AND substr(pickupAt, 1, 10) >= ? AND substr(pickupAt, 1, 10) <= ?").get(t.driverId, range.start, range.end).s : 0;
+    // Deadhead legs into the period's pickups count in the driver's
     // miles and pay too (owner, 2026-11-19) — precomputed by the
     // caller because the routing lookup is async.
-    const monthDeadheadMiles = t.driverId && deadheadByDriver ? (deadheadByDriver.get(t.driverId) || 0) : 0;
-    const driverPayCents = Math.round((monthLoadMiles + monthDeadheadMiles) * DRIVER_PAY_PER_MILE_CENTS);
-    const maintCents = truckCostCents(entries, t.id, loadIds, monthParam, ['Maintenance', 'Repairs'], null);
+    const periodDeadheadMiles = t.driverId && deadheadByDriver ? (deadheadByDriver.get(t.driverId) || 0) : 0;
+    const driverPayCents = Math.round((periodLoadMiles + periodDeadheadMiles) * DRIVER_PAY_PER_MILE_CENTS);
+    const maintCents = truckCostCents(entries, t.id, loadIds, range, ['Maintenance', 'Repairs'], null);
     const knownM = new Set(['Driver pay', 'Maintenance', 'Repairs']);
-    const otherCents = truckCostCents(entries, t.id, loadIds, monthParam, null, (c) => knownM.has(c) || c.startsWith('Fuel'));
+    const otherCents = truckCostCents(entries, t.id, loadIds, range, null, (c) => knownM.has(c) || c.startsWith('Fuel'));
     const costs = fuelCents + driverPayCents + maintCents + otherCents;
-    return { truckId: t.id, unitNumber: t.unitNumber, trips, revenueCents, fuelCents, driverPayCents, loadedMiles: monthLoadMiles, deadheadMiles: monthDeadheadMiles, maintCents, otherCents, profitCents: revenueCents - costs, loadsInMonth: loadsInMonth[ti] };
+    return { truckId: t.id, unitNumber: t.unitNumber, trips, revenueCents, fuelCents, driverPayCents, loadedMiles: periodLoadMiles, deadheadMiles: periodDeadheadMiles, maintCents, otherCents, profitCents: revenueCents - costs, loadsInPeriod: loadsInPeriod[ti], loadsInMonth: loadsInPeriod[ti] };
   });
-  return { trucks, monthFuelTotalCents: trucks.reduce((s, t) => s + t.fuelCents, 0), totalLoadsMonth };
+  return { trucks, fuelTotalCents: trucks.reduce((s, t) => s + t.fuelCents, 0), totalLoads: loadsInPeriod.reduce((s, n) => s + n, 0) };
+}
+
+function truckMonthlyFor(monthParam, entries, advanceRows, deadheadByDriver) {
+  const r = truckRangeFor(monthRange(monthParam), entries, deadheadByDriver);
+  return { trucks: r.trucks, monthFuelTotalCents: r.fuelTotalCents, totalLoadsMonth: r.totalLoads };
 }
 
 // How many monthly occurrences of a fixed payment fall in
@@ -3568,6 +3600,8 @@ admin.get('/cashflow', async (req, res) => {
   // routing lookups are async, so both maps are built once here and
   // handed to the synchronous profit builders below.
   const deadheadMonthMap = await monthDeadheadByDriver(monthParam);
+  const week = weekRange(req.query.week);
+  const deadheadWeekMap = await rangeDeadheadByDriver(week);
   const deadheadAllTimeMap = await allTimeDeadheadByDriver();
   const rcTotal = bookedRateCents();
   const entryRows = db.prepare(
@@ -3684,6 +3718,7 @@ admin.get('/cashflow', async (req, res) => {
   }
   const outCentsTotal = outCents + fixedAllTimeCents;
   const tm = truckMonthlyFor(monthParam, agg.entries, advanceRows, deadheadMonthMap);
+  const tw = truckRangeFor(week, agg.entries, deadheadWeekMap);
   const loads = db.prepare(
     `SELECT l.id, l.reference, u.name AS driverName FROM loads l
      LEFT JOIN users u ON u.id = l.driverId ORDER BY l.id DESC LIMIT 50`,
@@ -3697,12 +3732,14 @@ admin.get('/cashflow', async (req, res) => {
       .map((t) => ({ id: t.id, date: t.date, name: t.name, amountCents: t.amountCents, direction: t.direction })),
     month: { key: monthParam, inGroups: monthIn, outGroups: monthOut, inTotalCents: monthInTotal, outTotalCents: monthOutTotal, profitCents: monthInTotal - monthOutTotal },
     trucks: trucksOut, loads, totals, truckMonthly: tm.trucks, monthFuelTotalCents: tm.monthFuelTotalCents,
+    week: { start: week.start, end: week.end }, truckWeekly: tw.trucks, weekFuelTotalCents: tw.fuelTotalCents,
   });
 });
 admin.get('/cashflow/report.csv', async (req, res) => {
-  const section = ['total', 'monthly', 'trucks'].includes(req.query.section) ? req.query.section : 'monthly';
+  const section = ['total', 'monthly', 'trucks', 'trucks-weekly'].includes(req.query.section) ? req.query.section : 'monthly';
   const monthParam = /^\d{4}-\d{2}$/.test(req.query.month || '') ? req.query.month : new Date().toISOString().slice(0, 7);
-  const deadheadMonthMap = await monthDeadheadByDriver(monthParam);
+  const week = weekRange(req.query.week);
+  const deadheadMonthMap = section === 'trucks-weekly' ? await rangeDeadheadByDriver(week) : await monthDeadheadByDriver(monthParam);
   const { entries, advanceRows, all } = cashAllEntries();
   const fixed = db.prepare('SELECT * FROM fixed_payments WHERE active = 1 ORDER BY category').all();
   const money = (c) => (Number(c || 0) / 100).toFixed(2);
@@ -3759,18 +3796,21 @@ admin.get('/cashflow/report.csv', async (req, res) => {
     L.push(['Total out', money(outT)].map(q).join(','));
     L.push(['PROFIT', money(inT - outT)].map(q).join(','));
   } else {
-    const tm = truckMonthlyFor(monthParam, entries, advanceRows, deadheadMonthMap);
-    L.push(q('LXL Cash Flow — Per-truck — ' + monthParam));
-    L.push(q('Fuel note: per-truck fuel is the driver fuel receipts (on his loads plus unattached); the company Cash Flow fuel is the Pilot weekly bill. Revenue is booked rate-con revenue for loads picked up in the month, active loads included.'));
+    const weeklySection = section === 'trucks-weekly';
+    const tm = weeklySection
+      ? (() => { const r = truckRangeFor(week, entries, deadheadMonthMap); return { trucks: r.trucks }; })()
+      : truckMonthlyFor(monthParam, entries, advanceRows, deadheadMonthMap);
+    L.push(q('LXL Cash Flow — Per-truck — ' + (weeklySection ? 'week of ' + week.start + ' to ' + week.end + ' (Mon-Sun)' : monthParam)));
+    L.push(q('Fuel note: per-truck fuel is the driver fuel receipts (on his loads plus unattached); the company Cash Flow fuel is the Pilot weekly bill. Revenue is booked rate-con revenue for loads picked up in the ' + (weeklySection ? 'week' : 'month') + ', active loads included.'));
     L.push(['Truck', 'Loads', 'Revenue', 'Fuel (receipts)', 'Driver pay', 'Maintenance and repairs', 'Other', 'Profit', 'Margin'].map(q).join(','));
-    for (const t of tm.trucks) L.push(['Truck ' + t.unitNumber, t.loadsInMonth, money(t.revenueCents), money(t.fuelCents), money(t.driverPayCents), money(t.maintCents), money(t.otherCents), money(t.profitCents), t.revenueCents ? Math.round((t.profitCents / t.revenueCents) * 100) + '%' : ''].map(q).join(','));
+    for (const t of tm.trucks) L.push(['Truck ' + t.unitNumber, t.loadsInPeriod != null ? t.loadsInPeriod : t.loadsInMonth, money(t.revenueCents), money(t.fuelCents), money(t.driverPayCents), money(t.maintCents), money(t.otherCents), money(t.profitCents), t.revenueCents ? Math.round((t.profitCents / t.revenueCents) * 100) + '%' : ''].map(q).join(','));
     L.push('');
     L.push(q('Trips'));
     L.push(['Truck', 'Load', 'Rate', 'Trip expenses', 'Trip profit'].map(q).join(','));
     for (const t of tm.trucks) for (const trip of t.trips) L.push(['Truck ' + t.unitNumber, trip.reference, money(trip.rateCents), money(trip.expensesCents), money(trip.profitCents)].map(q).join(','));
   }
   res.setHeader('Content-Type', 'text/csv; charset=utf-8');
-  res.setHeader('Content-Disposition', 'attachment; filename="lxl-cashflow-' + section + '-' + monthParam + '.csv"');
+  res.setHeader('Content-Disposition', 'attachment; filename="lxl-cashflow-' + section + '-' + (section === 'trucks-weekly' ? week.start : monthParam) + '.csv"');
   res.send(L.join('\n'));
 });
 
@@ -5564,19 +5604,23 @@ const sumLegMiles = (legs) => Math.round(legs.reduce((s, l) => s + (l.miles || 0
 
 // Deadhead miles per driver for one month (Trucks profit): legs
 // between consecutive non-cancelled loads picked up that month.
-async function monthDeadheadByDriver(monthParam) {
-  // A deadhead leg belongs to the month of the pickup it drives TO,
-  // so the leg into the month's first load counts (and the leg out to
-  // next month's first load counts next month) — monthly pay then
+async function rangeDeadheadByDriver(range) {
+  // A deadhead leg belongs to the period of the pickup it drives TO,
+  // so the leg into the period's first load counts (and the leg out
+  // to the next period's first load counts then) — period pay then
   // sums to the all-time pay instead of dropping boundary legs.
   const out = new Map();
-  const driverIds = db.prepare("SELECT DISTINCT driverId FROM loads WHERE driverId IS NOT NULL AND status != 'cancelled' AND substr(pickupAt, 1, 7) = ?").all(monthParam).map((r) => r.driverId);
+  const driverIds = db.prepare("SELECT DISTINCT driverId FROM loads WHERE driverId IS NOT NULL AND status != 'cancelled' AND substr(pickupAt, 1, 10) >= ? AND substr(pickupAt, 1, 10) <= ?").all(range.start, range.end).map((r) => r.driverId);
   for (const driverId of driverIds) {
     const loads = loadsInPickupOrder(driverId, { statuses: ['active', 'completed'] });
     const legs = await deadheadLegsFor(loads);
-    out.set(driverId, sumLegMiles(legs.filter((leg) => String(leg.toLoad.pickupAt || '').slice(0, 7) === monthParam)));
+    out.set(driverId, sumLegMiles(legs.filter((leg) => { const d = String(leg.toLoad.pickupAt || '').slice(0, 10); return d >= range.start && d <= range.end; })));
   }
   return out;
+}
+
+async function monthDeadheadByDriver(monthParam) {
+  return rangeDeadheadByDriver(monthRange(monthParam));
 }
 
 // Deadhead miles per driver across all his non-cancelled loads.
