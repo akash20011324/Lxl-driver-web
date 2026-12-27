@@ -4191,21 +4191,37 @@ async function viewMaintenance(main) {
     '<div class="maint-odo">' + fmtMi(t.odometerMi) + ' <span>mi · live from TRC</span></div></div>' +
     (t.items.length ? t.items.map((it) => itemRow(t, it)).join('') : '<p class="empty">No services tracked for this truck yet — tap + Add service above.</p>') +
     '</section>';
-  const trailerPanel = (tr) => '<section class="maint-panel">' +
+  const fmtWhen = (v) => {
+    if (!v) return '';
+    const d = new Date(v);
+    return Number.isNaN(d.getTime()) ? String(v).slice(0, 10)
+      : d.toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+  };
+  const trailerPanel = (tr) => {
+    const hrsUpdatedAt = tr.reeferHoursUpdatedAt || tr.reeferHoursAt;
+    const hrsSource = tr.reeferHoursSource || (hrsUpdatedAt ? 'Manual entry' : null);
+    const autoSynced = hrsSource && hrsSource !== 'Manual entry';
+    const hrsNote = hrsUpdatedAt
+      ? (autoSynced
+        ? 'Engine hours auto-updated from ' + esc(hrsSource) + ' · last update ' + esc(fmtWhen(hrsUpdatedAt))
+          + (tr.reeferTotalHours !== null && tr.reeferTotalHours !== undefined ? ' · Total ' + fmtHrs(tr.reeferTotalHours) + ' hrs' : '')
+          + '. Update hours below overrides manually.'
+        : 'Hours entered manually · last update ' + esc(fmtWhen(hrsUpdatedAt)) + '.')
+      : 'Reefer hours not entered yet — tap Update hours and type in the reefer\'s hour meter.';
+    return '<section class="maint-panel">' +
     '<div class="maint-panel-head"><div><span class="maint-unit">' + esc(tr.unitNumber) + '</span> ' +
     '<span class="muted">' + esc(tr.desc || '') + '</span></div>' +
-    '<div class="maint-odo">' + fmtHrs(tr.reeferHours) + ' <span>hrs · reefer</span></div></div>' +
+    '<div class="maint-odo">' + fmtHrs(tr.reeferHours) + ' <span>engine hrs · reefer</span></div></div>' +
     '<div style="display:flex;gap:8px;align-items:center;margin:2px 0 10px;flex-wrap:wrap">' +
     '<button class="btn-ghost btn-sm" data-hours-open="' + tr.id + '">Update hours</button>' +
-    '<span class="small muted">' + (tr.reeferHoursAt
-      ? 'Hours last updated ' + esc(String(tr.reeferHoursAt).slice(0, 10)) + ' — type in the reefer\'s hour meter; Thermo King / Carrier sync will feed this automatically once connected.'
-      : 'Reefer hours not entered yet — tap Update hours and type in the reefer\'s hour meter.') + '</span></div>' +
+    '<span class="small muted">' + hrsNote + '</span></div>' +
     '<form class="maint-done-form hidden" data-hoursform="' + tr.id + '">' +
     '<div class="form-grid"><label>Reefer hours <input name="hours" type="number" min="0" step="any" required placeholder="e.g. 12480"></label></div>' +
     '<div class="form-actions"><button class="btn btn-sm" type="submit">Save hours</button> ' +
     '<button class="btn-ghost btn-sm" type="button" data-hours-cancel="' + tr.id + '">Cancel</button></div></form>' +
     (tr.items.length ? tr.items.map((it) => itemRowHrs(tr, it)).join('') : '<p class="empty">No services tracked for this trailer yet — tap + Add service above.</p>') +
     '</section>';
+  };
   const unitOptions = (units, newLabel) => units.map((u) => '<option value="' + u.id + '">' + esc(u.unitNumber) + (u.desc ? ' — ' + esc(u.desc) : '') + '</option>').join('') +
     '<option value="__new__">＋ Add new ' + newLabel + '…</option>';
   const addSvcForm = (kind) => {

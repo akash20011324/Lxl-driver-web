@@ -3108,6 +3108,10 @@ function ensureTrailerMaintSchema() {
     const tCols = db.prepare('PRAGMA table_info(trailers)').all();
     if (tCols.length && !tCols.some((c) => c.name === 'reeferHours')) db.exec('ALTER TABLE trailers ADD COLUMN reeferHours REAL');
     if (tCols.length && !tCols.some((c) => c.name === 'reeferHoursAt')) db.exec('ALTER TABLE trailers ADD COLUMN reeferHoursAt TEXT');
+    if (tCols.length && !tCols.some((c) => c.name === 'reeferTotalHours')) db.exec('ALTER TABLE trailers ADD COLUMN reeferTotalHours REAL');
+    if (tCols.length && !tCols.some((c) => c.name === 'reeferHoursSource')) db.exec('ALTER TABLE trailers ADD COLUMN reeferHoursSource TEXT');
+    if (tCols.length && !tCols.some((c) => c.name === 'reeferHoursUpdatedAt')) db.exec('ALTER TABLE trailers ADD COLUMN reeferHoursUpdatedAt TEXT');
+    if (tCols.length && !tCols.some((c) => c.name === 'reeferSerial')) db.exec('ALTER TABLE trailers ADD COLUMN reeferSerial TEXT');
   } catch (e) { console.error('trailer maintenance schema failed', e); }
 }
 ensureTrailerMaintSchema();
@@ -3226,7 +3230,7 @@ admin.get('/maintenance', (_req, res) => {
     trailers: trailers.map((tr) => ({
       id: tr.id, unitNumber: tr.unitNumber,
       desc: [tr.year, tr.kind, tr.make, tr.model].filter(Boolean).join(' ') || null,
-      reeferHours: tr.reeferHours ?? null, reeferHoursAt: tr.reeferHoursAt ?? null,
+      reeferHours: tr.reeferHours ?? null, reeferHoursAt: tr.reeferHoursAt ?? null, reeferTotalHours: tr.reeferTotalHours ?? null, reeferHoursSource: tr.reeferHoursSource ?? null, reeferHoursUpdatedAt: tr.reeferHoursUpdatedAt ?? tr.reeferHoursAt ?? null, reeferSerial: tr.reeferSerial ?? null,
       items: db.prepare('SELECT * FROM maintenance_items WHERE trailerId = ? ORDER BY intervalHrs').all(tr.id)
         .map((it) => serializeTrailerMaintItem(it, tr)),
     })),
@@ -3390,10 +3394,11 @@ admin.post('/maintenance/trailers/:id/hours', (req, res) => {
   if (!trailer) return err(res, 404, 'Trailer not found');
   const hrs = Number(req.body && req.body.hours);
   if (!Number.isFinite(hrs) || hrs < 0) return err(res, 400, 'Enter the reefer hours as a number');
-  db.prepare('UPDATE trailers SET reeferHours = ?, reeferHoursAt = ? WHERE id = ?').run(hrs, now(), trailer.id);
+  const ts = now();
+  db.prepare('UPDATE trailers SET reeferHours = ?, reeferHoursAt = ?, reeferHoursUpdatedAt = ?, reeferHoursSource = ? WHERE id = ?').run(hrs, ts, ts, 'Manual entry', trailer.id);
   try { checkTrailerMaintAlerts(trailer.id); } catch (e) { console.error('trailer maintenance alerts failed', e); }
   const fresh = db.prepare('SELECT * FROM trailers WHERE id = ?').get(trailer.id);
-  res.json({ ok: true, reeferHours: fresh.reeferHours, reeferHoursAt: fresh.reeferHoursAt });
+  res.json({ ok: true, reeferHours: fresh.reeferHours, reeferHoursAt: fresh.reeferHoursAt, reeferTotalHours: fresh.reeferTotalHours ?? null, reeferHoursSource: fresh.reeferHoursSource ?? null, reeferHoursUpdatedAt: fresh.reeferHoursUpdatedAt ?? fresh.reeferHoursAt ?? null });
 });
 
 // --- Cash Flow ---
@@ -7052,6 +7057,92 @@ app.post('/api/factoring-sync', otrSyncGuard, (req, res) => {
     return { reference, ok: true };
   });
   res.json({ ok: true, results });
+});
+
+
+// --- Reefer hours sync (owner, 2026-12-27) ------------------------------
+// A scheduled browser job reads the reefer telematics portal (Thermo
+// King TracKing for trailer 531; Carrier later for 5302) with the saved
+// login and posts the hour-meter reading here, same narrow pattern as
+// the OTR factoring sync: shared secret in "x-otr-sync-secret"
+// (otrSyncGuard above; 503 until OTR_SYNC_SECRET is configured).
+// Engine hours are the service counter (reeferHours); total hours are
+// stored alongside for reference. Guards: hours never go backwards,
+// and a jump over 500 hrs between syncs is rejected as a misread
+// (first sync for a trailer accepts any sane value, so the verified
+// TracKing reading seeds the counter). Manual "Update hours" in
+// Maintenance still overrides and is labelled "Manual entry".
+// REEFER_SYNC_GUARD_START
+function validateReeferHoursSync(storedEngine, storedTotal, engineHours, totalHours) {
+  if (!Number.isFinite(engineHours) || engineHours < 0 || engineHours > 1000000)
+    return { ok: false, error: 'invalid engineHours' };
+  if (totalHours !== null && totalHours !== undefined) {
+    if (!Number.isFinite(totalHours) || totalHours < 0 || totalHours > 1000000)
+      return { ok: false, error: 'invalid totalHours' };
+    if (totalHours < engineHours)
+      return { ok: false, error: 'totalHours below engineHours' };
+  }
+  if (storedEngine !== null && storedEngine !== undefined) {
+    if (engineHours < Number(storedEngine))
+      return { ok: false, error: 'engineHours went backwards' };
+    if (engineHours - Number(storedEngine) > 500)
+      return { ok: false, error: 'engineHours jump over 500 hrs' };
+  }
+  if (totalHours !== null && totalHours !== undefined &&
+      storedTotal !== null && storedTotal !== undefined) {
+    if (totalHours < Number(storedTotal))
+      return { ok: false, error: 'totalHours went backwards' };
+    if (totalHours - Number(storedTotal) > 500)
+      return { ok: false, error: 'totalHours jump over 500 hrs' };
+  }
+  return { ok: true };
+}
+// REEFER_SYNC_GUARD_END
+
+// Body: {"unitNumber":"531","engineHours":5976,"totalHours":6121,
+// "source":"Thermo King TracKing","observedAt":"2026-12-27T14:58:00Z",
+// "serial":"6001434249"} — or {"updates":[{...}, ...]} for several
+// trailers at once. Each update is applied independently; a rejected
+// item says why and changes nothing for that trailer.
+app.post('/api/reefer-hours-sync', otrSyncGuard, (req, res) => {
+  const body = req.body || {};
+  const updates = Array.isArray(body.updates) ? body.updates : [body];
+  if (!updates.length) return res.status(400).json({ ok: false, error: 'no updates' });
+  const results = updates.map((u) => {
+    const unitNumber = u && (u.unitNumber ?? u.trailerUnit ?? u.unit);
+    const unit = unitNumber === undefined || unitNumber === null ? '' : String(unitNumber).trim();
+    if (!unit) return { unitNumber: unitNumber ?? null, ok: false, error: 'invalid unitNumber' };
+    const trailer = db.prepare('SELECT * FROM trailers WHERE unitNumber = ?').get(unit);
+    if (!trailer) return { unitNumber: unit, ok: false, error: 'trailer not found' };
+    const engineHours = Number(u.engineHours);
+    const totalHours = u.totalHours === undefined || u.totalHours === null || u.totalHours === ''
+      ? null : Number(u.totalHours);
+    const verdict = validateReeferHoursSync(trailer.reeferHours, trailer.reeferTotalHours, engineHours, totalHours);
+    if (!verdict.ok) return { unitNumber: unit, ok: false, error: verdict.error };
+    let observedAt = null;
+    if (u.observedAt) {
+      const t = new Date(u.observedAt);
+      if (Number.isNaN(t.getTime())) return { unitNumber: unit, ok: false, error: 'invalid observedAt' };
+      if (t.getTime() > Date.now() + 24 * 3600 * 1000)
+        return { unitNumber: unit, ok: false, error: 'observedAt in the future' };
+      observedAt = t.toISOString();
+    }
+    const source = typeof u.source === 'string' && u.source.trim()
+      ? u.source.trim().slice(0, 80) : 'Telematics sync';
+    const serial = u.serial === undefined || u.serial === null || String(u.serial).trim() === ''
+      ? (trailer.reeferSerial ?? null) : String(u.serial).trim().slice(0, 40);
+    const updatedAt = observedAt || now();
+    db.prepare(`UPDATE trailers SET reeferHours = ?, reeferTotalHours = ?,
+      reeferHoursAt = ?, reeferHoursUpdatedAt = ?, reeferHoursSource = ?, reeferSerial = ?
+      WHERE id = ?`).run(engineHours,
+        totalHours === null ? (trailer.reeferTotalHours ?? null) : totalHours,
+        updatedAt, updatedAt, source, serial, trailer.id);
+    try { checkTrailerMaintAlerts(trailer.id); } catch (e) { console.error('trailer maintenance alerts failed', e); }
+    return { unitNumber: unit, ok: true, reeferHours: engineHours,
+      reeferTotalHours: totalHours === null ? (trailer.reeferTotalHours ?? null) : totalHours,
+      reeferHoursSource: source, reeferHoursUpdatedAt: updatedAt };
+  });
+  res.json({ ok: results.every((r) => r.ok), results });
 });
 
 // --- OTR Carrier API (owner, 2026-11-30) ---------------------------------
