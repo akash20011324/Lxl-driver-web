@@ -666,7 +666,7 @@ app.post('/api/auth/logout', auth, (req, res) => {
       }
     } catch { /* never block a sign-out */ }
   }
-  try { const _ds = openDispatchSession(req.user.id, etParts().date); if (_ds) checkoutDispatchSession(_ds, new Date().toISOString(), 'logout', req.user); } catch {}
+  try { const _ds = openDispatchSession(req.user.id, etParts().date); if (_ds) checkoutDispatchSession(_ds, new Date().toISOString(), (req.body && req.body.reason === 'idle') ? 'idle 30 min — auto logout' : 'logout', req.user); } catch {}
   db.prepare('DELETE FROM sessions WHERE token = ?').run(req.token);
   res.json({ ok: true });
 });
@@ -14236,7 +14236,7 @@ function recordDispatcherActivity(user, active = true, source = 'heartbeat') {
     const id = db.prepare('INSERT INTO dispatcher_sessions (userId,shiftDate,checkedInAt,lastActivityAt,lastHeartbeatAt,status,createdAt) VALUES (?,?,?,?,?,?,?)')
       .run(user.id, shiftDate, iso, iso, iso, 'active', iso).lastInsertRowid;
     sess = db.prepare('SELECT * FROM dispatcher_sessions WHERE id=?').get(id);
-    if (firstToday) dispatcherAlert(user, 'checkin', `LXL: ${user.name} checked in ${fmtET(iso)}.`, `checkin:${user.id}:${shiftDate}`);
+    dispatcherAlert(user, 'checkin', `LXL: ${user.name} checked in ${fmtET(iso)}.`, `checkin:${sess.id}`);
     return sess;
   }
   const dt = Math.min(Math.max(0, t - new Date(sess.lastHeartbeatAt)), 2 * 60 * 1000);
@@ -14264,10 +14264,12 @@ function dispatcherTrackingTick() {
       }
       if (!sess) continue;
       const idleFor = t - new Date(sess.lastActivityAt);
-      if (idleFor >= DISPATCH_IDLE_MS && sess.status !== 'idle') {
+      if (idleFor >= DISPATCH_IDLE_MS) {
         const idleSince = new Date(new Date(sess.lastActivityAt).getTime() + DISPATCH_IDLE_MS).toISOString();
-        db.prepare("UPDATE dispatcher_sessions SET status='idle', idleSince=?, idleAlertedAt=? WHERE id=?").run(idleSince, iso, sess.id);
-        dispatcherAlert(user, 'idle', `LXL: ${user.name} idle 30 min (last activity ${fmtET(sess.lastActivityAt)}).`, `idle:${sess.id}:${idleSince}`);
+        dispatcherAlert(user, 'idle', `LXL: ${user.name} idle 30 min (last activity ${fmtET(sess.lastActivityAt)}) — auto logged out / checked out.`, `idle:${sess.id}:${idleSince}`);
+        checkoutDispatchSession(sess, iso, 'idle 30 min — auto logout', user);
+        try { db.prepare('DELETE FROM sessions WHERE userId=?').run(user.id); } catch {}
+        continue;
       }
       const shiftEnd = etWallToUtc(et.date, DISPATCH_SHIFT_END_H);
       if (t >= shiftEnd) {
@@ -14285,6 +14287,7 @@ function dispatcherTrackingTick() {
   } catch (e) { console.error('[dispatcher-tracking] tick failed', e); }
 }
 setInterval(dispatcherTrackingTick, 60 * 1000);
+const dispatchPendingClose = new Map(); // token -> timer (refresh grace)
 app.post('/api/dispatcher-activity', (req, res) => {
   // Auth via Bearer, or token in body for sendBeacon tab-close
   let user = null, token = null;
@@ -14293,8 +14296,27 @@ app.post('/api/dispatcher-activity', (req, res) => {
   if (token) user = db.prepare('SELECT u.* FROM sessions s JOIN users u ON u.id=s.userId WHERE s.token=?').get(token);
   if (!user || !user.active) return err(res, 401, 'Authentication required');
   if (!isTrackedDispatcher(user)) return res.json({ ok: true, tracked: false });
+  if (!(req.body && req.body.closing) && dispatchPendingClose.has(token)) {
+    clearTimeout(dispatchPendingClose.get(token)); dispatchPendingClose.delete(token); // refresh — still here
+  }
   const sess = recordDispatcherActivity(user, req.body && req.body.active === false ? false : true, 'heartbeat');
-  if (req.body && req.body.closing && sess) checkoutDispatchSession(sess, new Date().toISOString(), 'tab closed', user);
+  if (req.body && req.body.closing && sess) {
+    // Tab close vs refresh: pagehide fires for both. Wait 8s; a refresh
+    // heartbeats again and cancels above. Real close: checkout + token
+    // invalidated, so reopening forces fresh login. Owner alert fires then.
+    if (!dispatchPendingClose.has(token)) {
+      const timer = setTimeout(() => {
+        dispatchPendingClose.delete(token);
+        try {
+          const open = openDispatchSession(user.id, etParts().date);
+          if (open) checkoutDispatchSession(open, new Date().toISOString(), 'tab closed — auto logout', user);
+          db.prepare('DELETE FROM sessions WHERE token=?').run(token);
+        } catch (e) { console.error('[dispatcher] tab-close logout failed', e); }
+      }, 8000);
+      if (timer.unref) timer.unref();
+      dispatchPendingClose.set(token, timer);
+    }
+  }
   res.json({ ok: true, tracked: true, status: sess ? sess.status : null });
 });
 app.get('/api/admin/dispatcher-tracking', auth, requireAdmin, (req, res) => {

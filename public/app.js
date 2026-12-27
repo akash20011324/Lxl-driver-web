@@ -45,7 +45,7 @@ function savedDispatchDriverId() {
 }
 
 const state = {
-  token: localStorage.getItem('lxl_token') || null,
+  token: sessionStorage.getItem('lxl_token_tab') || localStorage.getItem('lxl_token') || null,
   user: null,
   adminView: savedAdminView(),
   driverView: savedDriverView(),
@@ -614,11 +614,26 @@ window.viewFile = function (url, filename, mimeType) { downloadFile(url, filenam
 window.downloadFileAction = function (url, filename, mimeType) { downloadFile(url, filename, false, mimeType); };
 
 /* ---------- auth ---------- */
+function isDispatcherUser(u) { return !!(u && u.role === 'admin' && !u.isMainAdmin && (u.adminKind || 'dispatcher') === 'dispatcher'); }
 function signOutLocal() {
   state.token = null;
   state.user = null;
   localStorage.removeItem('lxl_token');
+  try { sessionStorage.removeItem('lxl_token_tab'); sessionStorage.removeItem('lxl_tab_alive'); } catch (e) {}
+  dispatchHeartbeatStarted = false;
   clearTimers();
+}
+function showDispatcherPopup(title, body, btnLabel, onOk) {
+  const old = document.getElementById('dispatcherPopup'); if (old) old.remove();
+  const modal = document.createElement('div');
+  modal.id = 'dispatcherPopup';
+  modal.className = 'docs-modal-backdrop';
+  modal.innerHTML = '<div class="docs-modal" style="max-width:440px;text-align:center;padding:28px">' +
+    '<div style="font-size:22px;font-weight:800;color:#d4af37;margin-bottom:10px">' + esc(title) + '</div>' +
+    '<p style="font-size:16px;line-height:1.5">' + esc(body) + '</p>' +
+    '<button class="btn w100" id="dispatcherPopupOk" type="button">' + esc(btnLabel || 'OK') + '</button></div>';
+  document.body.appendChild(modal);
+  document.getElementById('dispatcherPopupOk').addEventListener('click', () => { modal.remove(); if (onOk) onOk(); });
 }
 async function signOut() {
   try { await api('/api/auth/logout', { method: 'POST' }); } catch (e) { /* token may already be gone */ }
@@ -628,7 +643,15 @@ async function signOut() {
 function saveSession(user, token) {
   state.token = token;
   state.user = user;
-  localStorage.setItem('lxl_token', token);
+  if (isDispatcherUser(user)) {
+    // Dispatcher session lives ONLY in this tab (owner 2026-12-27):
+    // sessionStorage survives refresh, dies when tab/browser closes,
+    // so reopening the portal forces a fresh login + check-in.
+    localStorage.removeItem('lxl_token');
+    try { sessionStorage.setItem('lxl_token_tab', token); sessionStorage.setItem('lxl_tab_alive', token); } catch (e) {}
+  } else {
+    localStorage.setItem('lxl_token', token);
+  }
 }
 
 async function boot() {
@@ -664,8 +687,15 @@ async function boot() {
     try {
       const me = await api('/api/me');
       state.user = me;
-      enterShell();
-      return;
+      if (isDispatcherUser(me)) {
+        let tabAlive = null;
+        try { tabAlive = sessionStorage.getItem('lxl_tab_alive'); } catch (e) {}
+        if (tabAlive !== state.token) {
+          // Tab was closed / new tab: auto log out, force fresh login.
+          try { await api('/api/auth/logout', { method: 'POST' }); } catch (e) {}
+          signOutLocal();
+        } else { enterShell(); return; }
+      } else { enterShell(); return; }
     } catch (e) {
       signOutLocal(); // bad/expired token — fall through to sign-in
     }
@@ -749,6 +779,11 @@ function renderSignin(demo) {
       });
       saveSession(data.user, data.token);
       enterShell();
+      if (isDispatcherUser(data.user)) {
+        showDispatcherPopup('✅ Checked in — you\'re at work',
+          'Shift 8 AM–6 PM ET. Closing this tab logs you out and checks you out. Idle 30 minutes = auto check-out.',
+          'OK');
+      }
     } catch (err) { showError(err); btn.disabled = false; }
   });
   const demoBtn = document.getElementById('demoBtn');
@@ -812,20 +847,51 @@ let dispatchLastInteract = Date.now();
 let dispatchHeartbeatStarted = false;
 function startDispatcherHeartbeat() {
   if (dispatchHeartbeatStarted) return;
-  if (!(state.user && state.user.role === 'admin' && !state.user.isMainAdmin && (state.user.adminKind || 'dispatcher') === 'dispatcher')) return;
+  if (!isDispatcherUser(state.user)) return;
   dispatchHeartbeatStarted = true;
-  const bump = () => { dispatchLastInteract = Date.now(); };
+  dispatchLastInteract = Date.now();
+  let idleLogoutDone = false;
+  let warned10 = false, warned20 = false;
+  const bump = () => { dispatchLastInteract = Date.now(); warned10 = false; warned20 = false; };
   ['mousemove','mousedown','keydown','click','touchstart','scroll'].forEach((ev) => window.addEventListener(ev, bump, { passive: true }));
   const send = (closing) => {
     if (!state.token) return;
     const body = JSON.stringify({ active: Date.now() - dispatchLastInteract < 90000, closing: !!closing, token: state.token });
     try {
       if (closing && navigator.sendBeacon) navigator.sendBeacon('/api/dispatcher-activity', new Blob([body], { type: 'application/json' }));
-      else fetch('/api/dispatcher-activity', { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + state.token }, body, keepalive: true }).catch(() => {});
+      else fetch('/api/dispatcher-activity', { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + state.token }, body, keepalive: true })
+        .then((r) => { if (r.status === 401 && Date.now() - dispatchLastInteract >= 30 * 60 * 1000) idleLogout(); })
+        .catch(() => {});
     } catch (e) {}
+  };
+  const idleLogout = async () => {
+    if (idleLogoutDone) return;
+    idleLogoutDone = true;
+    try { await api('/api/auth/logout', { method: 'POST', body: JSON.stringify({ reason: 'idle' }) }); } catch (e) {}
+    signOutLocal();
+    showDispatcherPopup('⏰ Idle 30 minutes — checked out',
+      "You've been idle 30 minutes — you have been logged out and checked out. Log in again to check back in.",
+      'OK — log in again', () => boot());
   };
   send(false);
   setInterval(() => send(false), 60000);
+  setInterval(() => {
+    const idleMs = Date.now() - dispatchLastInteract;
+    if (idleMs >= 30 * 60 * 1000) idleLogout();
+    else if (idleMs >= 20 * 60 * 1000 && !warned20) {
+      warned20 = true;
+      showDispatcherPopup('⚠️ Idle 20 minutes',
+        "You've been idle 20 minutes — you'll be checked out and logged out in 10 minutes if there's no activity.",
+        "I'm back");
+    } else if (idleMs >= 10 * 60 * 1000 && !warned10) {
+      warned10 = true;
+      showDispatcherPopup('⚠️ Idle 10 minutes',
+        "You've been idle 10 minutes. You'll be checked out and logged out at 30 minutes idle.",
+        "I'm back");
+    }
+  }, 15000);
+  // Tab/browser close: beacon checkout + server invalidates token after
+  // a short grace (refresh heartbeats again and cancels). No popup.
   window.addEventListener('pagehide', () => send(true));
 }
 function fmtMs(ms) { const m = Math.round((ms || 0) / 60000); return m >= 60 ? Math.floor(m / 60) + 'h ' + (m % 60) + 'm' : m + 'm'; }
