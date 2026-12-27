@@ -834,7 +834,7 @@ function dispatcherTrackingHtml(data) {
   if (!data || !Array.isArray(data.dispatchers)) return '<h2 style="color:#d4af37;margin-top:28px">Dispatcher auto tracking</h2><p class="empty">Tracking unavailable right now.</p>';
   const badge = (st) => st === 'active' ? '<span style="color:#4ade80">● Active</span>' : st === 'idle' ? '<span style="color:#facc15">● Idle</span>' : st === 'out' ? '<span style="color:#94a3b8">● Checked out</span>' : '<span style="color:#f87171">● Not checked in</span>';
   return '<h2 style="color:#d4af37;margin-top:28px">Dispatcher auto tracking</h2>' +
-    '<p class="muted">Shift 8 AM–6 PM ET · login = checked in · 30 min no activity = idle · SMS alerts ' + (data.smsConfigured ? 'ON' : 'not configured yet (alerts logged below)') + '</p>' +
+    '<p class="muted">Shift 8 AM–6 PM ET · login = checked in · 30 min no activity = idle · Alerts sent to owner on WhatsApp</p>' +
     '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:14px">' +
     data.dispatchers.map((d) => '<div style="background:#0b1220;border:1px solid #1e3a8a;border-radius:12px;padding:16px">' +
       '<div style="font-size:18px;font-weight:700">' + esc(d.name) + '</div><div>' + badge(d.status) + '</div>' +
@@ -843,8 +843,8 @@ function dispatcherTrackingHtml(data) {
       '<div>Today: <b style="color:#4ade80">' + fmtMs(d.todayActiveMs) + ' active</b> · <b style="color:#facc15">' + fmtMs(d.todayIdleMs) + ' idle</b></div>' +
       '<div class="muted">Week: ' + fmtMs(d.weekActiveMs) + ' active · ' + fmtMs(d.weekIdleMs) + ' idle</div></div>').join('') +
     '</div><h3 style="color:#d4af37;margin-top:22px">Alert log</h3>' +
-    (data.alerts.length ? '<table class="table"><thead><tr><th>Time</th><th>Alert</th><th>SMS</th></tr></thead><tbody>' +
-      data.alerts.map((a) => '<tr><td>' + fmtETClient(a.createdAt) + '</td><td>' + esc(a.message) + '</td><td>' + esc(a.smsStatus) + '</td></tr>').join('') + '</tbody></table>'
+    (data.alerts.length ? '<table class="table"><thead><tr><th>Time</th><th>Alert</th><th>WhatsApp</th></tr></thead><tbody>' +
+      data.alerts.map((a) => '<tr><td>' + fmtETClient(a.createdAt) + '</td><td>' + esc(a.message) + '</td><td>' + esc(a.smsStatus === 'sent_whatsapp' ? 'sent' : a.smsStatus === 'not_configured' || a.smsStatus === 'pending' ? 'queued' : a.smsStatus) + '</td></tr>').join('') + '</tbody></table>'
       : '<p class="empty">No alerts yet.</p>');
 }
 

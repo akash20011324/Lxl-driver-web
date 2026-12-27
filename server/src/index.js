@@ -14159,7 +14159,9 @@ function ensureDispatcherTrackingSchema() {
     db.exec(`CREATE TABLE IF NOT EXISTS dispatcher_alerts (
       id INTEGER PRIMARY KEY AUTOINCREMENT, userId INTEGER, type TEXT NOT NULL,
       message TEXT NOT NULL, shiftDate TEXT, dedupeKey TEXT UNIQUE,
-      smsStatus TEXT NOT NULL DEFAULT 'pending', smsError TEXT, createdAt TEXT NOT NULL)`);
+      smsStatus TEXT NOT NULL DEFAULT 'pending', smsError TEXT, createdAt TEXT NOT NULL,
+      notifiedAt TEXT)`);
+    try { db.exec('ALTER TABLE dispatcher_alerts ADD COLUMN notifiedAt TEXT'); } catch {}
     db.exec('CREATE INDEX IF NOT EXISTS idx_ds_user_date ON dispatcher_sessions(userId, shiftDate)');
   } catch (e) { console.error('dispatcher tracking schema failed', e); }
 }
@@ -14319,6 +14321,28 @@ app.get('/api/admin/dispatcher-tracking', auth, requireAdmin, (req, res) => {
   });
   const alerts = db.prepare('SELECT a.*, u.name AS userName FROM dispatcher_alerts a LEFT JOIN users u ON u.id=a.userId ORDER BY a.id DESC LIMIT 50').all();
   res.json({ ok: true, shift: '8 AM-6 PM ET', lateDays: DISPATCH_LATE_DAYS, smsConfigured: !!(process.env.TWILIO_ACCOUNT_SID && process.env.TWILIO_AUTH_TOKEN && process.env.TWILIO_FROM_NUMBER), dispatchers: rows, alerts });
+});
+// Free WhatsApp/Muse alert delivery (owner, 2026-12-27 — no Twilio):
+// Muse monitor polls unnotified alerts, delivers to owner on WhatsApp,
+// then acks. Same sync secret guard as factoring/reefer syncs.
+app.get('/api/dispatcher-alerts-sync', otrSyncGuard, (req, res) => {
+  const since = Math.max(0, parseInt(req.query.since, 10) || 0);
+  const alerts = db.prepare(`SELECT a.id, a.type, a.message, a.createdAt, a.smsStatus, u.name AS dispatcherName
+    FROM dispatcher_alerts a LEFT JOIN users u ON u.id=a.userId
+    WHERE a.notifiedAt IS NULL AND a.id > ? ORDER BY a.id ASC LIMIT 50`).all(since);
+  res.json({ ok: true, alerts });
+});
+app.post('/api/dispatcher-alerts-sync/ack', otrSyncGuard, (req, res) => {
+  const ids = req.body && Array.isArray(req.body.ids)
+    ? [...new Set(req.body.ids.map((x) => parseInt(x, 10)).filter((x) => Number.isInteger(x) && x > 0))].slice(0, 200)
+    : null;
+  if (!ids) return err(res, 400, 'ids array required');
+  const upd = db.prepare(`UPDATE dispatcher_alerts SET notifiedAt=?,
+    smsStatus=CASE WHEN smsStatus IN ('not_configured','pending') THEN 'sent_whatsapp' ELSE smsStatus END
+    WHERE id=? AND notifiedAt IS NULL`);
+  let acked = 0;
+  for (const id of ids) acked += upd.run(now(), id).changes;
+  res.json({ ok: true, acked });
 });
 
 
