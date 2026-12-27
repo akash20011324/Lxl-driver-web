@@ -781,7 +781,7 @@ function renderSignin(demo) {
       enterShell();
       if (isDispatcherUser(data.user)) {
         showDispatcherPopup('✅ Checked in — you\'re at work',
-          'Shift 8 AM–6 PM ET. Closing this tab logs you out and checks you out. Idle 30 minutes = auto check-out.',
+          'Shift 8 AM–6 PM ET. Closing this tab logs you out and checks you out. Portal in front = active. Portal not in front for 30 minutes = auto check-out.',
           'OK');
       }
     } catch (err) { showError(err); btn.disabled = false; }
@@ -842,7 +842,10 @@ const ADMIN_VIEWS = [
 
 
 /* AUTO dispatcher tracking heartbeat (owner 2026-12-27): no buttons.
-   Login = checked in server-side; this reports activity every 60s. */
+   Login = checked in server-side; this reports presence every 60s.
+   Idle definition (owner 2026-12-27): portal tab visible + window
+   focused (in front) = ACTIVE, even with no mouse/keyboard. Idle
+   only runs while another tab/app is in front (hidden/unfocused). */
 let dispatchLastInteract = Date.now();
 let dispatchHeartbeatStarted = false;
 function startDispatcherHeartbeat() {
@@ -852,41 +855,60 @@ function startDispatcherHeartbeat() {
   dispatchLastInteract = Date.now();
   let idleLogoutDone = false;
   let warned10 = false, warned20 = false;
-  const bump = () => { dispatchLastInteract = Date.now(); warned10 = false; warned20 = false; };
+  let idleSince = null; // when portal left the front; null while in front
+  const inFront = () => document.visibilityState === 'visible' && document.hasFocus();
+  const bump = () => { dispatchLastInteract = Date.now(); if (inFront()) { idleSince = null; warned10 = false; warned20 = false; } };
   ['mousemove','mousedown','keydown','click','touchstart','scroll'].forEach((ev) => window.addEventListener(ev, bump, { passive: true }));
   const send = (closing) => {
     if (!state.token) return;
-    const body = JSON.stringify({ active: Date.now() - dispatchLastInteract < 90000, closing: !!closing, token: state.token });
+    const visible = document.visibilityState === 'visible';
+    const focused = document.hasFocus();
+    const body = JSON.stringify({ active: (visible && focused) || Date.now() - dispatchLastInteract < 90000, visible, focused, closing: !!closing, token: state.token });
     try {
       if (closing && navigator.sendBeacon) navigator.sendBeacon('/api/dispatcher-activity', new Blob([body], { type: 'application/json' }));
       else fetch('/api/dispatcher-activity', { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + state.token }, body, keepalive: true })
-        .then((r) => { if (r.status === 401 && Date.now() - dispatchLastInteract >= 30 * 60 * 1000) idleLogout(); })
+        .then((r) => { if (r.status === 401 && idleSince && Date.now() - idleSince >= 30 * 60 * 1000) idleLogout(); })
         .catch(() => {});
     } catch (e) {}
   };
+  const onPresenceChange = () => {
+    if (inFront()) {
+      // Back in front: not idle. Reset timer + warnings, clear any
+      // idle warning popup, tell server right away.
+      idleSince = null; warned10 = false; warned20 = false; dispatchLastInteract = Date.now();
+      const p = document.getElementById('dispatcherPopup');
+      if (p && /Idle (10|20) minutes/.test(p.textContent)) p.remove();
+    } else if (!idleSince) idleSince = Date.now();
+    send(false);
+  };
+  document.addEventListener('visibilitychange', onPresenceChange);
+  window.addEventListener('focus', onPresenceChange);
+  window.addEventListener('blur', onPresenceChange);
   const idleLogout = async () => {
     if (idleLogoutDone) return;
     idleLogoutDone = true;
     try { await api('/api/auth/logout', { method: 'POST', body: JSON.stringify({ reason: 'idle' }) }); } catch (e) {}
     signOutLocal();
     showDispatcherPopup('⏰ Idle 30 minutes — checked out',
-      "You've been idle 30 minutes — you have been logged out and checked out. Log in again to check back in.",
+      "The portal was not in front for 30 minutes — you have been logged out and checked out. Log in again to check back in.",
       'OK — log in again', () => boot());
   };
   send(false);
   setInterval(() => send(false), 60000);
   setInterval(() => {
-    const idleMs = Date.now() - dispatchLastInteract;
+    if (inFront()) { idleSince = null; warned10 = false; warned20 = false; dispatchLastInteract = Date.now(); return; }
+    if (!idleSince) idleSince = Date.now();
+    const idleMs = Date.now() - idleSince;
     if (idleMs >= 30 * 60 * 1000) idleLogout();
     else if (idleMs >= 20 * 60 * 1000 && !warned20) {
       warned20 = true;
       showDispatcherPopup('⚠️ Idle 20 minutes',
-        "You've been idle 20 minutes — you'll be checked out and logged out in 10 minutes if there's no activity.",
+        "The portal has not been in front for 20 minutes — you'll be checked out and logged out in 10 minutes. Bring the portal to the front to stay checked in.",
         "I'm back");
     } else if (idleMs >= 10 * 60 * 1000 && !warned10) {
       warned10 = true;
       showDispatcherPopup('⚠️ Idle 10 minutes',
-        "You've been idle 10 minutes. You'll be checked out and logged out at 30 minutes idle.",
+        "The portal has not been in front for 10 minutes. You'll be checked out and logged out at 30 minutes. Bring the portal to the front to stay checked in.",
         "I'm back");
     }
   }, 15000);
@@ -900,7 +922,7 @@ function dispatcherTrackingHtml(data) {
   if (!data || !Array.isArray(data.dispatchers)) return '<h2 style="color:#d4af37;margin-top:28px">Dispatcher auto tracking</h2><p class="empty">Tracking unavailable right now.</p>';
   const badge = (st) => st === 'active' ? '<span style="color:#4ade80">● Active</span>' : st === 'idle' ? '<span style="color:#facc15">● Idle</span>' : st === 'out' ? '<span style="color:#94a3b8">● Checked out</span>' : '<span style="color:#f87171">● Not checked in</span>';
   return '<h2 style="color:#d4af37;margin-top:28px">Dispatcher auto tracking</h2>' +
-    '<p class="muted">Shift 8 AM–6 PM ET · login = checked in · 30 min no activity = idle · Alerts sent to owner on WhatsApp</p>' +
+    '<p class="muted">Shift 8 AM–6 PM ET · login = checked in · portal in front = active · 30 min not in front = idle check-out · Alerts sent to owner on WhatsApp</p>' +
     '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:14px">' +
     data.dispatchers.map((d) => '<div style="background:#0b1220;border:1px solid #1e3a8a;border-radius:12px;padding:16px">' +
       '<div style="font-size:18px;font-weight:700">' + esc(d.name) + '</div><div>' + badge(d.status) + '</div>' +

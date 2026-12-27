@@ -14137,7 +14137,10 @@ app.get('/files/:id', fileAuth, (req, res) => {
 // otherwise /api/* requests 404 'Not found' before reaching them (bug 2026-12-27).
 // ---------------------------------------------------------------------------
 // AUTO dispatcher tracking (owner, 2026-12-27): no punch buttons.
-// Login = checked in, portal activity heartbeat, 30 min no activity = idle,
+// Login = checked in. Idle definition (owner 2026-12-27): portal tab
+// visible + window focused (in front) = ACTIVE even with no
+// mouse/keyboard; idle only while hidden/unfocused (other tab/app
+// in front). 30 min idle = auto check-out,
 // logout/tab-close/6 PM Eastern = checked out. SMS via Twilio env; when
 // not configured alerts are stored with smsStatus='not_configured'.
 // ---------------------------------------------------------------------------
@@ -14162,6 +14165,8 @@ function ensureDispatcherTrackingSchema() {
       smsStatus TEXT NOT NULL DEFAULT 'pending', smsError TEXT, createdAt TEXT NOT NULL,
       notifiedAt TEXT)`);
     try { db.exec('ALTER TABLE dispatcher_alerts ADD COLUMN notifiedAt TEXT'); } catch {}
+    try { db.exec('ALTER TABLE dispatcher_sessions ADD COLUMN presenceVisible INTEGER'); } catch {}
+    try { db.exec('ALTER TABLE dispatcher_sessions ADD COLUMN presenceFocused INTEGER'); } catch {}
     db.exec('CREATE INDEX IF NOT EXISTS idx_ds_user_date ON dispatcher_sessions(userId, shiftDate)');
   } catch (e) { console.error('dispatcher tracking schema failed', e); }
 }
@@ -14227,7 +14232,12 @@ function checkoutDispatchSession(sess, atIso, reason, user) {
     `checkout:${sess.id}`);
   return true;
 }
-function recordDispatcherActivity(user, active = true, source = 'heartbeat') {
+function recordDispatcherActivity(user, active = true, source = 'heartbeat', presence = null) {
+  // Presence wins over raw activity: in front (visible+focused) is
+  // active with zero input; hidden/unfocused is idle even if the
+  // client recently saw input before switching away.
+  if (presence && typeof presence.visible === 'boolean' && typeof presence.focused === 'boolean')
+    active = presence.visible && presence.focused;
   if (!isTrackedDispatcher(user)) return null;
   const t = new Date(), iso = t.toISOString(), shiftDate = etParts(t).date;
   let sess = openDispatchSession(user.id, shiftDate);
@@ -14241,14 +14251,22 @@ function recordDispatcherActivity(user, active = true, source = 'heartbeat') {
   }
   const dt = Math.min(Math.max(0, t - new Date(sess.lastHeartbeatAt)), 2 * 60 * 1000);
   let activeMs = sess.activeMs, idleMs = sess.idleMs;
-  if (source !== 'login') { if (active) activeMs += dt; else idleMs += dt; }
+  // Accrue the elapsed interval by the PREVIOUS heartbeat's presence
+  // (that is the state the dispatcher was in during it); fall back to
+  // this heartbeat's state for sessions predating presence columns.
+  const wasInFront = sess.presenceVisible == null ? active : !!(sess.presenceVisible && sess.presenceFocused);
+  if (source !== 'login') { if (wasInFront) activeMs += dt; else idleMs += dt; }
   let status = sess.status, idleSince = sess.idleSince, idleAlertedAt = sess.idleAlertedAt;
   if (active) {
-    if (status === 'idle') dispatcherAlert(user, 'active_again', `LXL: ${user.name} active again ${fmtET(iso)} after idle.`, `active:${sess.id}:${sess.idleSince}`);
+    if (status === 'idle' && idleAlertedAt) dispatcherAlert(user, 'active_again', `LXL: ${user.name} active again ${fmtET(iso)} after idle.`, `active:${sess.id}:${sess.idleSince}`);
     status = 'active'; idleSince = null; idleAlertedAt = null;
+  } else {
+    status = 'idle'; if (!idleSince) idleSince = sess.lastActivityAt || iso;
   }
-  db.prepare('UPDATE dispatcher_sessions SET lastHeartbeatAt=?, lastActivityAt=?, activeMs=?, idleMs=?, status=?, idleSince=?, idleAlertedAt=? WHERE id=?')
-    .run(iso, active ? iso : sess.lastActivityAt, activeMs, idleMs, status, idleSince, idleAlertedAt, sess.id);
+  const pVis = presence && typeof presence.visible === 'boolean' ? (presence.visible ? 1 : 0) : sess.presenceVisible;
+  const pFoc = presence && typeof presence.focused === 'boolean' ? (presence.focused ? 1 : 0) : sess.presenceFocused;
+  db.prepare('UPDATE dispatcher_sessions SET lastHeartbeatAt=?, lastActivityAt=?, activeMs=?, idleMs=?, status=?, idleSince=?, idleAlertedAt=?, presenceVisible=?, presenceFocused=? WHERE id=?')
+    .run(iso, active ? iso : sess.lastActivityAt, activeMs, idleMs, status, idleSince, idleAlertedAt, pVis, pFoc, sess.id);
   return db.prepare('SELECT * FROM dispatcher_sessions WHERE id=?').get(sess.id);
 }
 function dispatcherTrackingTick() {
@@ -14266,7 +14284,7 @@ function dispatcherTrackingTick() {
       const idleFor = t - new Date(sess.lastActivityAt);
       if (idleFor >= DISPATCH_IDLE_MS) {
         const idleSince = new Date(new Date(sess.lastActivityAt).getTime() + DISPATCH_IDLE_MS).toISOString();
-        dispatcherAlert(user, 'idle', `LXL: ${user.name} idle 30 min (last activity ${fmtET(sess.lastActivityAt)}) — auto logged out / checked out.`, `idle:${sess.id}:${idleSince}`);
+        dispatcherAlert(user, 'idle', `LXL: ${user.name} idle 30 min (portal not in front since ${fmtET(sess.lastActivityAt)}) — auto logged out / checked out.`, `idle:${sess.id}:${idleSince}`);
         checkoutDispatchSession(sess, iso, 'idle 30 min — auto logout', user);
         try { db.prepare('DELETE FROM sessions WHERE userId=?').run(user.id); } catch {}
         continue;
@@ -14299,7 +14317,8 @@ app.post('/api/dispatcher-activity', (req, res) => {
   if (!(req.body && req.body.closing) && dispatchPendingClose.has(token)) {
     clearTimeout(dispatchPendingClose.get(token)); dispatchPendingClose.delete(token); // refresh — still here
   }
-  const sess = recordDispatcherActivity(user, req.body && req.body.active === false ? false : true, 'heartbeat');
+  const sess = recordDispatcherActivity(user, req.body && req.body.active === false ? false : true, 'heartbeat',
+    req.body ? { visible: req.body.visible, focused: req.body.focused } : null);
   if (req.body && req.body.closing && sess) {
     // Tab close vs refresh: pagehide fires for both. Wait 8s; a refresh
     // heartbeats again and cancels above. Real close: checkout + token
