@@ -14133,145 +14133,8 @@ app.get('/files/:id', fileAuth, (req, res) => {
   res.sendFile(filePath);
 });
 
-// ---------------------------------------------------------------------------
-// Static frontend (web build only) + SPA fallback
-// Serves the repo-root public/ directory (created by the frontend builder)
-// from the same process. Placed AFTER all /api/* and /files/* routes so
-// API 404s still return JSON. Resolved relative to this file, not cwd.
-// ---------------------------------------------------------------------------
-const PUBLIC_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'public');
-// The portal page and its script/style must never be served from a
-// device cache: a dispatch tablet that kept an old app.js showed
-// pre-fix load cards for hours while the data was already correct
-// (owner, 2026-11-17). no-store makes every fresh page load pick up
-// the latest deploy.
-app.use((req, res, next) => {
-  if (req.path === '/' || req.path === '/index.html' || req.path === '/app.js' || req.path === '/styles.css') {
-    res.set('Cache-Control', 'no-store');
-  }
-  next();
-});
-app.use(express.static(PUBLIC_DIR));
-app.get('*', (req, res) => {
-  if (req.path.startsWith('/api/') || req.path.startsWith('/files/')) return err(res, 404, 'Not found');
-  const indexPath = path.join(PUBLIC_DIR, 'index.html');
-  if (fs.existsSync(indexPath)) { res.set('Cache-Control', 'no-store'); return res.sendFile(indexPath); }
-  return err(res, 404, 'Not found');
-});
-
-// ---------------------------------------------------------------------------
-// Errors / 404 / start
-// ---------------------------------------------------------------------------
-// One-off (owner, 2026-12-01): his ~$1,800 repairs receipt, uploaded from
-// the app on Nov 30 with no load assigned, was filed as a fuel receipt, so
-// it sat invisible in the truck's fuel totals instead of Documents →
-// Expenses — no load. The owner confirmed it is repairs: re-file it as an
-// expense receipt (kind 'receipt', category 'repairs') so it shows in
-// Expenses — no load and stops counting as fuel. Guarded to exactly that
-// upload (his driver account, unattached, $1,800–$1,899, Nov 30–Dec 1);
-// idempotent — after the move the row no longer matches.
-function refileRepairsReceipt20261201() {
-  try {
-    const u = db.prepare("SELECT id FROM users WHERE role = 'driver' AND name LIKE 'Akash%' ORDER BY id LIMIT 1").get();
-    if (!u) { console.log('[DOC-FIX] driver not found — skipped'); return; }
-    const rows = db.prepare(
-      "SELECT id, amountCents, category, createdAt FROM documents WHERE driverId = ? AND loadId IS NULL AND kind = 'fuel_receipt' AND (category IS NULL OR category = 'fuel') AND amountCents >= 180000 AND amountCents < 190000 AND createdAt >= '2026-11-30' AND createdAt < '2026-12-02'",
-    ).all(u.id);
-    for (const r of rows) {
-      db.prepare("UPDATE documents SET kind = 'receipt', category = 'repairs' WHERE id = ?").run(r.id);
-      console.log(`[DOC-FIX] refiled document ${r.id} ($${(r.amountCents / 100).toFixed(2)}, uploaded ${r.createdAt}) from fuel to repairs expense (no load)`);
-    }
-    if (!rows.length) console.log('[DOC-FIX] no matching misfiled receipt found (already fixed or none)');
-  } catch (e) {
-    console.error('[DOC-FIX] failed', e);
-  }
-}
-
-// One-off (owner, 2026-12-22): the December Zelle payments to Arsh
-// (Dec 1 $1,500; Dec 14 $9,000 + $4,000) are NOT driver pay — they
-// repay money borrowed to buy truck 1302, given back via Arsh.
-// Recategorize exactly those bank entries to Loan repayment
-// (principal: cash out, excluded from operating profit) and clear
-// any learned bank rule that would auto-file Zelle-to-Arsh as
-// Driver pay again. Idempotent: after the move nothing matches.
-function recategorizeArshLoanRepayment20261222() {
-  try {
-    db.prepare('CREATE TABLE IF NOT EXISTS one_off_jobs (name TEXT PRIMARY KEY, doneAt TEXT)').run();
-    if (db.prepare('SELECT name FROM one_off_jobs WHERE name = ?').get('arsh-loan-repayment-2026-12-22')) return;
-    const rows = db.prepare(
-      `SELECT id, date, amountCents, note FROM cash_entries
-       WHERE direction = 'out' AND category = 'Driver pay' AND source = 'bank'
-         AND UPPER(COALESCE(note, '')) LIKE '%ZELLE%' AND UPPER(COALESCE(note, '')) LIKE '%ARSH%'
-         AND ((date = '2026-12-01' AND amountCents = 150000)
-           OR (date = '2026-12-14' AND amountCents IN (900000, 400000)))`,
-    ).all();
-    for (const r of rows) {
-      db.prepare('UPDATE cash_entries SET category = ?, note = ? WHERE id = ?')
-        .run(LOAN_REPAYMENT_CATEGORY, String(r.note || '') + ' — loan repayment (truck 1302 debt via Arsh; owner 2026-12-22)', r.id);
-      console.log(`[LOAN-FIX] entry ${r.id} ${r.date} $${(r.amountCents / 100).toFixed(2)} Driver pay -> Loan repayment`);
-    }
-    try {
-      const cleared = db.prepare("DELETE FROM bank_rules WHERE direction = 'out' AND category = 'Driver pay' AND UPPER(pattern) LIKE '%ARSH%'").run();
-      if (cleared.changes) console.log(`[LOAN-FIX] cleared ${cleared.changes} learned Zelle-Arsh Driver pay bank rule(s)`);
-    } catch { /* bank_rules may not exist yet */ }
-    console.log(`[LOAN-FIX] recategorized ${rows.length} Arsh Zelle entries to Loan repayment`);
-    db.prepare('INSERT INTO one_off_jobs (name, doneAt) VALUES (?, ?)').run('arsh-loan-repayment-2026-12-22', now());
-  } catch (e) {
-    console.error('[LOAN-FIX] failed', e);
-  }
-}
-
-// One-off (owner, 2026-12-22): dispatch pay is fixed — Ali $600 +
-// Aisha $600 at the START of each month. Seed both as fixed monthly
-// payments from December 2026 (earlier months keep their actual bank
-// entries; no back-history invented) and remove December-onward
-// Dispatch pay bank entries (December showed only a $380 Zelle to
-// Aisha) so the month counts $1,200 exactly, never $1,200 + $380.
-// Idempotent via marker; isDispatchFixedTx guards future bank copies.
-function setupDispatchFixedPay20261222() {
-  try {
-    db.prepare('CREATE TABLE IF NOT EXISTS one_off_jobs (name TEXT PRIMARY KEY, doneAt TEXT)').run();
-    if (db.prepare('SELECT name FROM one_off_jobs WHERE name = ?').get('dispatch-fixed-pay-2026-12-22')) return;
-    db.prepare(`CREATE TABLE IF NOT EXISTS fixed_payments (
-      id INTEGER PRIMARY KEY AUTOINCREMENT, category TEXT, amountCents INTEGER,
-      note TEXT, active INTEGER DEFAULT 1, createdAt TEXT)`).run();
-    for (const note of ['Dispatch pay — Ali ($600/mo, start of month)', 'Dispatch pay — Aisha ($600/mo, start of month)']) {
-      const exists = db.prepare("SELECT id FROM fixed_payments WHERE category = 'Dispatch pay' AND note = ? AND active = 1").get(note);
-      if (!exists) {
-        db.prepare('INSERT INTO fixed_payments (category, amountCents, note, createdAt) VALUES (?, ?, ?, ?)')
-          .run('Dispatch pay', 60000, note, '2026-12-01T00:00:00.000Z');
-        console.log('[DISPATCH-FIX] added fixed ' + note + ' from 2026-12');
-      }
-    }
-    // December-onward Dispatch pay entries are replaced by the fixed
-    // $1,200 — delete them and ignore their bank transactions.
-    const rows = db.prepare(
-      "SELECT id, date, amountCents, note FROM cash_entries WHERE direction = 'out' AND category = 'Dispatch pay' AND date >= ?",
-    ).all(DISPATCH_FIXED_START);
-    for (const r of rows) {
-      db.prepare("UPDATE bank_transactions SET status = 'ignored', entryId = NULL WHERE entryId = ?").run(r.id);
-      db.prepare('DELETE FROM cash_entries WHERE id = ?').run(r.id);
-      console.log(`[DISPATCH-FIX] removed entry ${r.id} ${r.date} $${(r.amountCents / 100).toFixed(2)} (${r.note || ''}) — covered by fixed dispatch pay`);
-    }
-    // Pending bank copies of dispatch pay: ignore, never provisional.
-    const pend = db.prepare("SELECT * FROM bank_transactions WHERE status = 'pending' AND direction = 'out' AND date >= ?").all(DISPATCH_FIXED_START);
-    let ignored = 0;
-    for (const tx of pend) if (isDispatchFixedTx(tx)) {
-      db.prepare("UPDATE bank_transactions SET status = 'ignored', entryId = NULL WHERE id = ?").run(tx.id);
-      ignored += 1;
-    }
-    try {
-      const cleared = db.prepare("DELETE FROM bank_rules WHERE direction = 'out' AND category = 'Dispatch pay' AND (UPPER(pattern) LIKE '%AISHA%' OR UPPER(pattern) LIKE '%ALI%')").run();
-      if (cleared.changes) console.log(`[DISPATCH-FIX] cleared ${cleared.changes} learned dispatch bank rule(s)`);
-    } catch { /* bank_rules may not exist yet */ }
-    console.log(`[DISPATCH-FIX] fixed dispatch pay $1,200/mo from 2026-12; removed ${rows.length} entr${rows.length === 1 ? 'y' : 'ies'}, ignored ${ignored} pending bank tx`);
-    db.prepare('INSERT INTO one_off_jobs (name, doneAt) VALUES (?, ?)').run('dispatch-fixed-pay-2026-12-22', now());
-  } catch (e) {
-    console.error('[DISPATCH-FIX] failed', e);
-  }
-}
-
-
+// NOTE: routes must register BEFORE the static/SPA 404 handler below,
+// otherwise /api/* requests 404 'Not found' before reaching them (bug 2026-12-27).
 // ---------------------------------------------------------------------------
 // AUTO dispatcher tracking (owner, 2026-12-27): no punch buttons.
 // Login = checked in, portal activity heartbeat, 30 min no activity = idle,
@@ -14457,6 +14320,146 @@ app.get('/api/admin/dispatcher-tracking', auth, requireAdmin, (req, res) => {
   const alerts = db.prepare('SELECT a.*, u.name AS userName FROM dispatcher_alerts a LEFT JOIN users u ON u.id=a.userId ORDER BY a.id DESC LIMIT 50').all();
   res.json({ ok: true, shift: '8 AM-6 PM ET', lateDays: DISPATCH_LATE_DAYS, smsConfigured: !!(process.env.TWILIO_ACCOUNT_SID && process.env.TWILIO_AUTH_TOKEN && process.env.TWILIO_FROM_NUMBER), dispatchers: rows, alerts });
 });
+
+
+// ---------------------------------------------------------------------------
+// Static frontend (web build only) + SPA fallback
+// Serves the repo-root public/ directory (created by the frontend builder)
+// from the same process. Placed AFTER all /api/* and /files/* routes so
+// API 404s still return JSON. Resolved relative to this file, not cwd.
+// ---------------------------------------------------------------------------
+const PUBLIC_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'public');
+// The portal page and its script/style must never be served from a
+// device cache: a dispatch tablet that kept an old app.js showed
+// pre-fix load cards for hours while the data was already correct
+// (owner, 2026-11-17). no-store makes every fresh page load pick up
+// the latest deploy.
+app.use((req, res, next) => {
+  if (req.path === '/' || req.path === '/index.html' || req.path === '/app.js' || req.path === '/styles.css') {
+    res.set('Cache-Control', 'no-store');
+  }
+  next();
+});
+app.use(express.static(PUBLIC_DIR));
+app.get('*', (req, res) => {
+  if (req.path.startsWith('/api/') || req.path.startsWith('/files/')) return err(res, 404, 'Not found');
+  const indexPath = path.join(PUBLIC_DIR, 'index.html');
+  if (fs.existsSync(indexPath)) { res.set('Cache-Control', 'no-store'); return res.sendFile(indexPath); }
+  return err(res, 404, 'Not found');
+});
+
+// ---------------------------------------------------------------------------
+// Errors / 404 / start
+// ---------------------------------------------------------------------------
+// One-off (owner, 2026-12-01): his ~$1,800 repairs receipt, uploaded from
+// the app on Nov 30 with no load assigned, was filed as a fuel receipt, so
+// it sat invisible in the truck's fuel totals instead of Documents →
+// Expenses — no load. The owner confirmed it is repairs: re-file it as an
+// expense receipt (kind 'receipt', category 'repairs') so it shows in
+// Expenses — no load and stops counting as fuel. Guarded to exactly that
+// upload (his driver account, unattached, $1,800–$1,899, Nov 30–Dec 1);
+// idempotent — after the move the row no longer matches.
+function refileRepairsReceipt20261201() {
+  try {
+    const u = db.prepare("SELECT id FROM users WHERE role = 'driver' AND name LIKE 'Akash%' ORDER BY id LIMIT 1").get();
+    if (!u) { console.log('[DOC-FIX] driver not found — skipped'); return; }
+    const rows = db.prepare(
+      "SELECT id, amountCents, category, createdAt FROM documents WHERE driverId = ? AND loadId IS NULL AND kind = 'fuel_receipt' AND (category IS NULL OR category = 'fuel') AND amountCents >= 180000 AND amountCents < 190000 AND createdAt >= '2026-11-30' AND createdAt < '2026-12-02'",
+    ).all(u.id);
+    for (const r of rows) {
+      db.prepare("UPDATE documents SET kind = 'receipt', category = 'repairs' WHERE id = ?").run(r.id);
+      console.log(`[DOC-FIX] refiled document ${r.id} ($${(r.amountCents / 100).toFixed(2)}, uploaded ${r.createdAt}) from fuel to repairs expense (no load)`);
+    }
+    if (!rows.length) console.log('[DOC-FIX] no matching misfiled receipt found (already fixed or none)');
+  } catch (e) {
+    console.error('[DOC-FIX] failed', e);
+  }
+}
+
+// One-off (owner, 2026-12-22): the December Zelle payments to Arsh
+// (Dec 1 $1,500; Dec 14 $9,000 + $4,000) are NOT driver pay — they
+// repay money borrowed to buy truck 1302, given back via Arsh.
+// Recategorize exactly those bank entries to Loan repayment
+// (principal: cash out, excluded from operating profit) and clear
+// any learned bank rule that would auto-file Zelle-to-Arsh as
+// Driver pay again. Idempotent: after the move nothing matches.
+function recategorizeArshLoanRepayment20261222() {
+  try {
+    db.prepare('CREATE TABLE IF NOT EXISTS one_off_jobs (name TEXT PRIMARY KEY, doneAt TEXT)').run();
+    if (db.prepare('SELECT name FROM one_off_jobs WHERE name = ?').get('arsh-loan-repayment-2026-12-22')) return;
+    const rows = db.prepare(
+      `SELECT id, date, amountCents, note FROM cash_entries
+       WHERE direction = 'out' AND category = 'Driver pay' AND source = 'bank'
+         AND UPPER(COALESCE(note, '')) LIKE '%ZELLE%' AND UPPER(COALESCE(note, '')) LIKE '%ARSH%'
+         AND ((date = '2026-12-01' AND amountCents = 150000)
+           OR (date = '2026-12-14' AND amountCents IN (900000, 400000)))`,
+    ).all();
+    for (const r of rows) {
+      db.prepare('UPDATE cash_entries SET category = ?, note = ? WHERE id = ?')
+        .run(LOAN_REPAYMENT_CATEGORY, String(r.note || '') + ' — loan repayment (truck 1302 debt via Arsh; owner 2026-12-22)', r.id);
+      console.log(`[LOAN-FIX] entry ${r.id} ${r.date} $${(r.amountCents / 100).toFixed(2)} Driver pay -> Loan repayment`);
+    }
+    try {
+      const cleared = db.prepare("DELETE FROM bank_rules WHERE direction = 'out' AND category = 'Driver pay' AND UPPER(pattern) LIKE '%ARSH%'").run();
+      if (cleared.changes) console.log(`[LOAN-FIX] cleared ${cleared.changes} learned Zelle-Arsh Driver pay bank rule(s)`);
+    } catch { /* bank_rules may not exist yet */ }
+    console.log(`[LOAN-FIX] recategorized ${rows.length} Arsh Zelle entries to Loan repayment`);
+    db.prepare('INSERT INTO one_off_jobs (name, doneAt) VALUES (?, ?)').run('arsh-loan-repayment-2026-12-22', now());
+  } catch (e) {
+    console.error('[LOAN-FIX] failed', e);
+  }
+}
+
+// One-off (owner, 2026-12-22): dispatch pay is fixed — Ali $600 +
+// Aisha $600 at the START of each month. Seed both as fixed monthly
+// payments from December 2026 (earlier months keep their actual bank
+// entries; no back-history invented) and remove December-onward
+// Dispatch pay bank entries (December showed only a $380 Zelle to
+// Aisha) so the month counts $1,200 exactly, never $1,200 + $380.
+// Idempotent via marker; isDispatchFixedTx guards future bank copies.
+function setupDispatchFixedPay20261222() {
+  try {
+    db.prepare('CREATE TABLE IF NOT EXISTS one_off_jobs (name TEXT PRIMARY KEY, doneAt TEXT)').run();
+    if (db.prepare('SELECT name FROM one_off_jobs WHERE name = ?').get('dispatch-fixed-pay-2026-12-22')) return;
+    db.prepare(`CREATE TABLE IF NOT EXISTS fixed_payments (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, category TEXT, amountCents INTEGER,
+      note TEXT, active INTEGER DEFAULT 1, createdAt TEXT)`).run();
+    for (const note of ['Dispatch pay — Ali ($600/mo, start of month)', 'Dispatch pay — Aisha ($600/mo, start of month)']) {
+      const exists = db.prepare("SELECT id FROM fixed_payments WHERE category = 'Dispatch pay' AND note = ? AND active = 1").get(note);
+      if (!exists) {
+        db.prepare('INSERT INTO fixed_payments (category, amountCents, note, createdAt) VALUES (?, ?, ?, ?)')
+          .run('Dispatch pay', 60000, note, '2026-12-01T00:00:00.000Z');
+        console.log('[DISPATCH-FIX] added fixed ' + note + ' from 2026-12');
+      }
+    }
+    // December-onward Dispatch pay entries are replaced by the fixed
+    // $1,200 — delete them and ignore their bank transactions.
+    const rows = db.prepare(
+      "SELECT id, date, amountCents, note FROM cash_entries WHERE direction = 'out' AND category = 'Dispatch pay' AND date >= ?",
+    ).all(DISPATCH_FIXED_START);
+    for (const r of rows) {
+      db.prepare("UPDATE bank_transactions SET status = 'ignored', entryId = NULL WHERE entryId = ?").run(r.id);
+      db.prepare('DELETE FROM cash_entries WHERE id = ?').run(r.id);
+      console.log(`[DISPATCH-FIX] removed entry ${r.id} ${r.date} $${(r.amountCents / 100).toFixed(2)} (${r.note || ''}) — covered by fixed dispatch pay`);
+    }
+    // Pending bank copies of dispatch pay: ignore, never provisional.
+    const pend = db.prepare("SELECT * FROM bank_transactions WHERE status = 'pending' AND direction = 'out' AND date >= ?").all(DISPATCH_FIXED_START);
+    let ignored = 0;
+    for (const tx of pend) if (isDispatchFixedTx(tx)) {
+      db.prepare("UPDATE bank_transactions SET status = 'ignored', entryId = NULL WHERE id = ?").run(tx.id);
+      ignored += 1;
+    }
+    try {
+      const cleared = db.prepare("DELETE FROM bank_rules WHERE direction = 'out' AND category = 'Dispatch pay' AND (UPPER(pattern) LIKE '%AISHA%' OR UPPER(pattern) LIKE '%ALI%')").run();
+      if (cleared.changes) console.log(`[DISPATCH-FIX] cleared ${cleared.changes} learned dispatch bank rule(s)`);
+    } catch { /* bank_rules may not exist yet */ }
+    console.log(`[DISPATCH-FIX] fixed dispatch pay $1,200/mo from 2026-12; removed ${rows.length} entr${rows.length === 1 ? 'y' : 'ies'}, ignored ${ignored} pending bank tx`);
+    db.prepare('INSERT INTO one_off_jobs (name, doneAt) VALUES (?, ?)').run('dispatch-fixed-pay-2026-12-22', now());
+  } catch (e) {
+    console.error('[DISPATCH-FIX] failed', e);
+  }
+}
+
 
 app.use((_req, res) => err(res, 404, 'Not found'));
 

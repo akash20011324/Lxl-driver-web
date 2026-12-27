@@ -6,10 +6,11 @@
 // Refresh persistence (owner's ask, 2026-11-16): remember which section
 // the user was in, so refreshing the page lands back on that section
 // instead of the Dashboard. Kept per browser in localStorage.
-const ADMIN_VIEW_KEYS = ['dashboard', 'drivers', 'driverDocs', 'admins', 'equipment', 'loads', 'documents', 'payroll', 'unitDocs', 'requests', 'dispatch', 'locations', 'ratecons', 'factoring', 'maintenance', 'cashflow', 'dispatchers'];
+const ADMIN_VIEW_KEYS = ['dashboard', 'drivers', 'driverDocs', 'admins', 'equipment', 'loads', 'documents', 'payroll', 'unitDocs', 'requests', 'dispatch', 'locations', 'ratecons', 'factoring', 'maintenance', 'cashflow'];
 function savedAdminView() {
   try {
     const v = localStorage.getItem('lxl_admin_view');
+    if (v === 'dispatchers') return 'admins'; // merged into Admins / Dispatchers (owner, 2026-12-27)
     if (v && ADMIN_VIEW_KEYS.includes(v)) return v;
   } catch (e) {}
   return 'dashboard';
@@ -790,7 +791,7 @@ window.signOut = signOut;
 const ADMIN_VIEWS = [
   ['dashboard', 'Dashboard'],
   ['drivers', 'Drivers'],
-  ['admins', 'Admins'],
+  ['admins', 'Admins / Dispatchers'],
   ['equipment', 'Trucks & Trailers'],
   ['loads', 'Loads'],
   ['documents', 'Documents'],
@@ -802,7 +803,6 @@ const ADMIN_VIEWS = [
   ['factoring', 'OTR Factoring'],
   ['maintenance', 'Maintenance'],
   ['cashflow', 'Cash Flow'],
-  ['dispatchers', 'Dispatchers'],
 ];
 
 
@@ -830,10 +830,10 @@ function startDispatcherHeartbeat() {
 }
 function fmtMs(ms) { const m = Math.round((ms || 0) / 60000); return m >= 60 ? Math.floor(m / 60) + 'h ' + (m % 60) + 'm' : m + 'm'; }
 function fmtETClient(iso) { return iso ? new Date(iso).toLocaleTimeString('en-US', { timeZone: 'America/New_York', hour: 'numeric', minute: '2-digit' }) + ' ET' : '—'; }
-async function viewDispatchers(main) {
-  const data = await api('/api/admin/dispatcher-tracking');
+function dispatcherTrackingHtml(data) {
+  if (!data || !Array.isArray(data.dispatchers)) return '<h2 style="color:#d4af37;margin-top:28px">Dispatcher auto tracking</h2><p class="empty">Tracking unavailable right now.</p>';
   const badge = (st) => st === 'active' ? '<span style="color:#4ade80">● Active</span>' : st === 'idle' ? '<span style="color:#facc15">● Idle</span>' : st === 'out' ? '<span style="color:#94a3b8">● Checked out</span>' : '<span style="color:#f87171">● Not checked in</span>';
-  main.innerHTML = '<h2 style="color:#d4af37">Dispatchers — auto tracking</h2>' +
+  return '<h2 style="color:#d4af37;margin-top:28px">Dispatcher auto tracking</h2>' +
     '<p class="muted">Shift 8 AM–6 PM ET · login = checked in · 30 min no activity = idle · SMS alerts ' + (data.smsConfigured ? 'ON' : 'not configured yet (alerts logged below)') + '</p>' +
     '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:14px">' +
     data.dispatchers.map((d) => '<div style="background:#0b1220;border:1px solid #1e3a8a;border-radius:12px;padding:16px">' +
@@ -846,7 +846,6 @@ async function viewDispatchers(main) {
     (data.alerts.length ? '<table class="table"><thead><tr><th>Time</th><th>Alert</th><th>SMS</th></tr></thead><tbody>' +
       data.alerts.map((a) => '<tr><td>' + fmtETClient(a.createdAt) + '</td><td>' + esc(a.message) + '</td><td>' + esc(a.smsStatus) + '</td></tr>').join('') + '</tbody></table>'
       : '<p class="empty">No alerts yet.</p>');
-  addTimer(() => { if (state.adminView === 'dispatchers') renderAdminView('dispatchers'); }, 60000);
 }
 
 function renderAdminShell() {
@@ -1112,7 +1111,7 @@ async function toggleBell() {
 // a saved order (e.g. a newer page) keep their default relative order
 // at the end.
 function orderedAdminViews() {
-  const visible = ADMIN_VIEWS.filter(([key]) => (key !== 'admins' && key !== 'dispatchers') || (state.user && (state.user.isMainAdmin || state.user.adminKind === 'admin')));
+  const visible = ADMIN_VIEWS.filter(([key]) => key !== 'admins' || (state.user && (state.user.isMainAdmin || state.user.adminKind === 'admin')));
   const saved = state.organizing && Array.isArray(state.organizeOrder)
     ? state.organizeOrder
     : (Array.isArray(state.sidebarOrder) ? state.sidebarOrder : []);
@@ -1276,6 +1275,7 @@ function renderAdminSidebar(pendingRequests) {
 
 let renderSeq = 0;
 async function renderAdminView(view) {
+  if (view === 'dispatchers') view = 'admins'; // merged section (owner, 2026-12-27)
   const seq = ++renderSeq;
   state.adminView = view;
   try {
@@ -1353,7 +1353,6 @@ async function renderAdminView(view) {
     else if (view === 'factoring') await viewFactoring(main);
     else if (view === 'maintenance') await viewMaintenance(main);
     else if (view === 'cashflow') await viewCashflow(main);
-    else if (view === 'dispatchers') await viewDispatchers(main);
   } catch (e) {
     if (seq !== renderSeq) return; // a newer navigation already won
     main.innerHTML = '<p class="empty">Could not load this view. ' + esc(e && e.message ? e.message : '') + '</p><p><button class="btn-ghost btn-sm" id="viewRetry">Retry</button></p>';
@@ -1403,7 +1402,7 @@ async function liveProbeDrivers() {
   return [drivers, units];
 }
 async function liveProbeAdmins() {
-  return [await api('/api/admin/admins')];
+  return [await api('/api/admin/admins'), await api('/api/admin/dispatcher-tracking').catch(() => null)];
 }
 async function liveProbeEquipment() {
   const [trucks, trailers, drivers] = await Promise.all([
@@ -2687,11 +2686,14 @@ async function viewDriverDocuments(main) {
 async function viewAdmins(main) {
   document.body.classList.add('admins-bg'); // control-room photo + liquid glass (removed on view switch)
   ensureAdminsBgLayer();
-  const admins = await api('/api/admin/admins');
+  const [admins, tracking] = await Promise.all([
+    api('/api/admin/admins'),
+    api('/api/admin/dispatcher-tracking').catch(() => null),
+  ]);
   const list = Array.isArray(admins) ? admins : [];
   const roleOf = (a) => a.isMainAdmin ? 'Main Admin' : (a.adminKind === 'admin' ? 'Admin' : 'Dispatcher');
   main.innerHTML =
-    '<div class="rc-head"><h1>Admins & Dispatchers</h1>' +
+    '<div class="rc-head"><h1>Admins / Dispatchers</h1>' +
     '<button class="btn btn-blue" type="button" data-toggle-add="addAdminCard">+ Add admin</button></div>' +
     '<div class="card add-unit-card" id="addAdminCard" hidden><h3>Add admin / dispatcher</h3><form id="addAdminForm">' +
     '<div class="form-row">' +
@@ -2724,7 +2726,8 @@ async function viewAdmins(main) {
           ? '<span class="small muted">' + (a.isMainAdmin ? 'Main admin — can’t be deleted' : '') + '</span>'
           : '<button class="btn btn-danger btn-sm" data-delete-admin="' + a.id + '" data-admin-name="' + esc(a.name) + '">Delete</button>') +
         '</div></div></div>';
-    }).join('') + '</div>' : '<p class="empty">No admins yet.</p>');
+    }).join('') + '</div>' : '<p class="empty">No admins yet.</p>') +
+    dispatcherTrackingHtml(tracking);
 
   const addCard = document.getElementById('addAdminCard');
   main.querySelector('[data-toggle-add]').addEventListener('click', () => { addCard.hidden = !addCard.hidden; });
