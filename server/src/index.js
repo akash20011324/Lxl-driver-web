@@ -14387,6 +14387,99 @@ app.post('/api/dispatcher-alerts-sync/ack', otrSyncGuard, (req, res) => {
 });
 
 
+/* DAT Load Board (owner 2026-12-27): custom in-portal board.
+   DAT blocks embedding/popup was rejected; owner wants the earlier
+   custom version powered by DAT API access. Email sent to DAT
+   2026-12-27 for Connexion API pricing/approval. Until credentials
+   are configured, clearly-labeled SAMPLE loads are returned and
+   filtered server-side. NO scraping / bot browsing of DAT site.
+   Env (Render): DAT_API_KEY, DAT_USERNAME, DAT_PASSWORD,
+   DAT_API_BASE_URL (optional override).
+   TODO(DAT): when Connexion credentials + sandbox certification
+   arrive, confirm exact auth flow (OAuth/token endpoint), search
+   endpoint path + request/response schema from DAT developer docs,
+   then map fields in datMapLoad() below. BookNow POST is NOT
+   wired: booking always requires explicit dispatcher confirmation
+   and, until DAT BookNow API is certified, a call to the broker. */
+const DAT_SAMPLE_LOADS = [
+  { id: 'SAMPLE-1', broker: 'Sample Broker A', credit: 98, phone: '555-0101', origin: 'Indianapolis, IN', destination: 'Chicago, IL', pickupDateOffset: 0, pickupTime: '08:00', deliveryTime: '16:00', rate: 1450, loadedMiles: 184, deadheadMiles: 12, weight: 38000, temp: '34°F', equipment: 'Reefer', bookNow: true },
+  { id: 'SAMPLE-2', broker: 'Sample Broker B', credit: 95, phone: '555-0102', origin: 'Indianapolis, IN', destination: 'Columbus, OH', pickupDateOffset: 0, pickupTime: '10:00', deliveryTime: '18:00', rate: 1100, loadedMiles: 175, deadheadMiles: 25, weight: 42000, temp: '-10°F', equipment: 'Reefer', bookNow: false },
+  { id: 'SAMPLE-3', broker: 'Sample Broker C', credit: 99, phone: '555-0103', origin: 'Philadelphia, PA', destination: 'Indianapolis, IN', pickupDateOffset: 1, pickupTime: '06:00', deliveryTime: '22:00', rate: 2600, loadedMiles: 576, deadheadMiles: 18, weight: 35000, temp: '36°F', equipment: 'Reefer', bookNow: true },
+  { id: 'SAMPLE-4', broker: 'Sample Broker D', credit: 92, phone: '555-0104', origin: 'Philadelphia, PA', destination: 'Atlanta, GA', pickupDateOffset: 1, pickupTime: '09:00', deliveryTime: '07:00 +1d', rate: 2400, loadedMiles: 663, deadheadMiles: 40, weight: 44000, temp: '0°F', equipment: 'Reefer', bookNow: false },
+  { id: 'SAMPLE-5', broker: 'Sample Broker E', credit: 97, phone: '555-0105', origin: 'Chicago, IL', destination: 'Indianapolis, IN', pickupDateOffset: 0, pickupTime: '14:00', deliveryTime: '21:00', rate: 1250, loadedMiles: 184, deadheadMiles: 60, weight: 30000, temp: '38°F', equipment: 'Reefer', bookNow: true },
+  { id: 'SAMPLE-6', broker: 'Sample Broker F', credit: 90, phone: '555-0106', origin: 'Columbus, OH', destination: 'Philadelphia, PA', pickupDateOffset: 2, pickupTime: '07:00', deliveryTime: '19:00', rate: 1700, loadedMiles: 470, deadheadMiles: 90, weight: 40000, temp: '-5°F', equipment: 'Reefer', bookNow: false },
+];
+function datRpm(l) { const m = (l.loadedMiles || 0) + (l.deadheadMiles || 0); return m > 0 && l.rate ? Math.round((l.rate / m) * 100) / 100 : null; }
+function datMapLoad(raw) {
+  // TODO(DAT): adjust field names to certified Connexion schema.
+  const l = {
+    id: String(raw.id || raw.loadId || raw.referenceId || ''),
+    broker: raw.broker || raw.companyName || raw.posterName || '—',
+    credit: raw.credit ?? raw.creditScore ?? null,
+    phone: raw.phone || raw.contactPhone || '',
+    origin: raw.origin || [raw.originCity, raw.originState].filter(Boolean).join(', '),
+    destination: raw.destination || [raw.destinationCity, raw.destinationState].filter(Boolean).join(', '),
+    pickupDate: raw.pickupDate || raw.pickupEarliest || null,
+    pickupTime: raw.pickupTime || '', deliveryTime: raw.deliveryTime || '',
+    rate: Number(raw.rate || raw.totalRate || raw.price) || null,
+    loadedMiles: Number(raw.loadedMiles || raw.miles || raw.tripMiles) || null,
+    deadheadMiles: Number(raw.deadheadMiles || raw.deadhead) || 0,
+    weight: Number(raw.weight) || null,
+    temp: raw.temp || raw.temperature || '', equipment: raw.equipment || 'Reefer',
+    bookNow: !!(raw.bookNow || raw.bookable),
+  };
+  l.rpm = datRpm(l);
+  return l;
+}
+app.get('/api/loadboard/search', auth, requireAdmin, async (req, res) => {
+  const q = req.query || {};
+  const truck = String(q.truck || '');
+  const origin = String(q.origin || '').trim().toLowerCase();
+  const destination = String(q.destination || '').trim().toLowerCase();
+  const date = String(q.date || '').trim();
+  const radius = Math.max(0, parseInt(q.radius, 10) || 0);
+  const minRpm = parseFloat(q.minRpm) || 0;
+  const maxWeight = parseInt(q.maxWeight, 10) || 0;
+  const configured = !!(process.env.DAT_API_KEY || (process.env.DAT_USERNAME && process.env.DAT_PASSWORD));
+  const applyFilters = (loads) => loads.filter((l) => {
+    if (origin && !String(l.origin).toLowerCase().includes(origin.split(',')[0].trim())) return false;
+    if (destination && !String(l.destination).toLowerCase().includes(destination.split(',')[0].trim())) return false;
+    if (date && l.pickupDate && String(l.pickupDate).slice(0, 10) !== date) return false;
+    if (minRpm && (l.rpm == null || l.rpm < minRpm)) return false;
+    if (maxWeight && l.weight && l.weight > maxWeight) return false;
+    return true;
+  }).sort((a, b) => (b.rpm || 0) - (a.rpm || 0));
+  if (!configured) {
+    const today = new Date();
+    const loads = DAT_SAMPLE_LOADS.map((s) => {
+      const d = new Date(today); d.setDate(d.getDate() + (s.pickupDateOffset || 0));
+      const l = Object.assign({}, s, { pickupDate: d.toISOString().slice(0, 10), sample: true });
+      delete l.pickupDateOffset; l.rpm = datRpm(l); return l;
+    });
+    return res.json({ ok: true, configured: false, sample: true, truck, radius,
+      message: 'Waiting for DAT API access — email sent Dec 27, sample loads shown',
+      loads: applyFilters(loads) });
+  }
+  try {
+    // TODO(DAT): replace path/auth with certified Connexion contract.
+    const base = (process.env.DAT_API_BASE_URL || 'https://api.dat.com').replace(/\/$/, '');
+    const params = new URLSearchParams({ equipment: 'Reefer' });
+    if (q.origin) params.set('origin', q.origin);
+    if (radius) params.set('originRadius', String(radius));
+    if (q.destination) params.set('destination', q.destination);
+    if (date) params.set('pickupDate', date);
+    const headers = { Accept: 'application/json' };
+    if (process.env.DAT_API_KEY) headers.Authorization = 'Bearer ' + process.env.DAT_API_KEY;
+    const r = await fetch(base + '/loads/search?' + params.toString(), { headers });
+    if (!r.ok) return err(res, 502, 'DAT API returned ' + r.status + ' — check DAT credentials / Connexion setup');
+    const data = await r.json().catch(() => null);
+    const raw = Array.isArray(data) ? data : (data && (data.loads || data.results || data.data)) || [];
+    return res.json({ ok: true, configured: true, sample: false, truck, radius, loads: applyFilters(raw.map(datMapLoad)) });
+  } catch (e) {
+    return err(res, 502, 'DAT API unreachable: ' + (e && e.message ? e.message : 'error'));
+  }
+});
+
 // ---------------------------------------------------------------------------
 // Static frontend (web build only) + SPA fallback
 // Serves the repo-root public/ directory (created by the frontend builder)
