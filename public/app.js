@@ -6,7 +6,7 @@
 // Refresh persistence (owner's ask, 2026-11-16): remember which section
 // the user was in, so refreshing the page lands back on that section
 // instead of the Dashboard. Kept per browser in localStorage.
-const ADMIN_VIEW_KEYS = ['dashboard', 'drivers', 'driverDocs', 'admins', 'equipment', 'loads', 'documents', 'payroll', 'unitDocs', 'requests', 'dispatch', 'locations', 'ratecons', 'factoring', 'maintenance', 'cashflow'];
+const ADMIN_VIEW_KEYS = ['dashboard', 'drivers', 'driverDocs', 'admins', 'equipment', 'loads', 'documents', 'payroll', 'unitDocs', 'requests', 'dispatch', 'locations', 'ratecons', 'factoring', 'maintenance', 'cashflow', 'dispatchers'];
 function savedAdminView() {
   try {
     const v = localStorage.getItem('lxl_admin_view');
@@ -802,7 +802,52 @@ const ADMIN_VIEWS = [
   ['factoring', 'OTR Factoring'],
   ['maintenance', 'Maintenance'],
   ['cashflow', 'Cash Flow'],
+  ['dispatchers', 'Dispatchers'],
 ];
+
+
+/* AUTO dispatcher tracking heartbeat (owner 2026-12-27): no buttons.
+   Login = checked in server-side; this reports activity every 60s. */
+let dispatchLastInteract = Date.now();
+let dispatchHeartbeatStarted = false;
+function startDispatcherHeartbeat() {
+  if (dispatchHeartbeatStarted) return;
+  if (!(state.user && state.user.role === 'admin' && !state.user.isMainAdmin && (state.user.adminKind || 'dispatcher') === 'dispatcher')) return;
+  dispatchHeartbeatStarted = true;
+  const bump = () => { dispatchLastInteract = Date.now(); };
+  ['mousemove','mousedown','keydown','click','touchstart','scroll'].forEach((ev) => window.addEventListener(ev, bump, { passive: true }));
+  const send = (closing) => {
+    if (!state.token) return;
+    const body = JSON.stringify({ active: Date.now() - dispatchLastInteract < 90000, closing: !!closing, token: state.token });
+    try {
+      if (closing && navigator.sendBeacon) navigator.sendBeacon('/api/dispatcher-activity', new Blob([body], { type: 'application/json' }));
+      else fetch('/api/dispatcher-activity', { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + state.token }, body, keepalive: true }).catch(() => {});
+    } catch (e) {}
+  };
+  send(false);
+  setInterval(() => send(false), 60000);
+  window.addEventListener('pagehide', () => send(true));
+}
+function fmtMs(ms) { const m = Math.round((ms || 0) / 60000); return m >= 60 ? Math.floor(m / 60) + 'h ' + (m % 60) + 'm' : m + 'm'; }
+function fmtETClient(iso) { return iso ? new Date(iso).toLocaleTimeString('en-US', { timeZone: 'America/New_York', hour: 'numeric', minute: '2-digit' }) + ' ET' : '—'; }
+async function viewDispatchers(main) {
+  const data = await api('/api/admin/dispatcher-tracking');
+  const badge = (st) => st === 'active' ? '<span style="color:#4ade80">● Active</span>' : st === 'idle' ? '<span style="color:#facc15">● Idle</span>' : st === 'out' ? '<span style="color:#94a3b8">● Checked out</span>' : '<span style="color:#f87171">● Not checked in</span>';
+  main.innerHTML = '<h2 style="color:#d4af37">Dispatchers — auto tracking</h2>' +
+    '<p class="muted">Shift 8 AM–6 PM ET · login = checked in · 30 min no activity = idle · SMS alerts ' + (data.smsConfigured ? 'ON' : 'not configured yet (alerts logged below)') + '</p>' +
+    '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:14px">' +
+    data.dispatchers.map((d) => '<div style="background:#0b1220;border:1px solid #1e3a8a;border-radius:12px;padding:16px">' +
+      '<div style="font-size:18px;font-weight:700">' + esc(d.name) + '</div><div>' + badge(d.status) + '</div>' +
+      '<div class="muted">In: ' + fmtETClient(d.checkedInAt) + (d.checkedOutAt ? ' · Out: ' + fmtETClient(d.checkedOutAt) : '') + '</div>' +
+      '<div class="muted">Last activity: ' + fmtETClient(d.lastActivityAt) + '</div>' +
+      '<div>Today: <b style="color:#4ade80">' + fmtMs(d.todayActiveMs) + ' active</b> · <b style="color:#facc15">' + fmtMs(d.todayIdleMs) + ' idle</b></div>' +
+      '<div class="muted">Week: ' + fmtMs(d.weekActiveMs) + ' active · ' + fmtMs(d.weekIdleMs) + ' idle</div></div>').join('') +
+    '</div><h3 style="color:#d4af37;margin-top:22px">Alert log</h3>' +
+    (data.alerts.length ? '<table class="table"><thead><tr><th>Time</th><th>Alert</th><th>SMS</th></tr></thead><tbody>' +
+      data.alerts.map((a) => '<tr><td>' + fmtETClient(a.createdAt) + '</td><td>' + esc(a.message) + '</td><td>' + esc(a.smsStatus) + '</td></tr>').join('') + '</tbody></table>'
+      : '<p class="empty">No alerts yet.</p>');
+  addTimer(() => { if (state.adminView === 'dispatchers') renderAdminView('dispatchers'); }, 60000);
+}
 
 function renderAdminShell() {
   const app = document.getElementById('app');
@@ -817,6 +862,7 @@ function renderAdminShell() {
   const bellBtn = document.getElementById('bellBtn');
   if (bellBtn) bellBtn.addEventListener('click', toggleBell);
   startAdminNotifier();
+  startDispatcherHeartbeat();
   liveState.view = null;
   liveState.sig = null;
   startLiveRefresh();
@@ -1066,7 +1112,7 @@ async function toggleBell() {
 // a saved order (e.g. a newer page) keep their default relative order
 // at the end.
 function orderedAdminViews() {
-  const visible = ADMIN_VIEWS.filter(([key]) => key !== 'admins' || (state.user && (state.user.isMainAdmin || state.user.adminKind === 'admin')));
+  const visible = ADMIN_VIEWS.filter(([key]) => (key !== 'admins' && key !== 'dispatchers') || (state.user && (state.user.isMainAdmin || state.user.adminKind === 'admin')));
   const saved = state.organizing && Array.isArray(state.organizeOrder)
     ? state.organizeOrder
     : (Array.isArray(state.sidebarOrder) ? state.sidebarOrder : []);
@@ -1307,6 +1353,7 @@ async function renderAdminView(view) {
     else if (view === 'factoring') await viewFactoring(main);
     else if (view === 'maintenance') await viewMaintenance(main);
     else if (view === 'cashflow') await viewCashflow(main);
+    else if (view === 'dispatchers') await viewDispatchers(main);
   } catch (e) {
     if (seq !== renderSeq) return; // a newer navigation already won
     main.innerHTML = '<p class="empty">Could not load this view. ' + esc(e && e.message ? e.message : '') + '</p><p><button class="btn-ghost btn-sm" id="viewRetry">Retry</button></p>';

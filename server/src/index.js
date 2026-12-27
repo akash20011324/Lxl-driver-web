@@ -649,6 +649,7 @@ app.post('/api/auth/login', (req, res) => {
       db.prepare("UPDATE trailers SET yardStatus = 'road' WHERE driverId = ?").run(user.id);
     } catch { /* never block a sign-in */ }
   }
+  try { recordDispatcherActivity(user, true, 'login'); } catch { /* never block sign-in */ }
   res.json({ user: publicUser(user), token: createSession(user.id) });
 });
 
@@ -665,6 +666,7 @@ app.post('/api/auth/logout', auth, (req, res) => {
       }
     } catch { /* never block a sign-out */ }
   }
+  try { const _ds = openDispatchSession(req.user.id, etParts().date); if (_ds) checkoutDispatchSession(_ds, new Date().toISOString(), 'logout', req.user); } catch {}
   db.prepare('DELETE FROM sessions WHERE token = ?').run(req.token);
   res.json({ ok: true });
 });
@@ -14268,6 +14270,193 @@ function setupDispatchFixedPay20261222() {
     console.error('[DISPATCH-FIX] failed', e);
   }
 }
+
+
+// ---------------------------------------------------------------------------
+// AUTO dispatcher tracking (owner, 2026-12-27): no punch buttons.
+// Login = checked in, portal activity heartbeat, 30 min no activity = idle,
+// logout/tab-close/6 PM Eastern = checked out. SMS via Twilio env; when
+// not configured alerts are stored with smsStatus='not_configured'.
+// ---------------------------------------------------------------------------
+const DISPATCH_TZ = 'America/New_York';
+const DISPATCH_SHIFT_START_H = 8;
+const DISPATCH_SHIFT_END_H = 18;
+const DISPATCH_IDLE_MS = 30 * 60 * 1000;
+const DISPATCH_STALE_MS = 35 * 60 * 1000;
+// Late alert days: Mon-Fri default (1=Mon..7=Sun), override DISPATCH_LATE_DAYS="1,2,3,4,5,6"
+const DISPATCH_LATE_DAYS = String(process.env.DISPATCH_LATE_DAYS || '1,2,3,4,5').split(',').map((x) => Number(x.trim())).filter(Boolean);
+function ensureDispatcherTrackingSchema() {
+  try {
+    db.exec(`CREATE TABLE IF NOT EXISTS dispatcher_sessions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, userId INTEGER NOT NULL, shiftDate TEXT NOT NULL,
+      checkedInAt TEXT NOT NULL, checkedOutAt TEXT, lastActivityAt TEXT NOT NULL,
+      lastHeartbeatAt TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'active',
+      activeMs INTEGER NOT NULL DEFAULT 0, idleMs INTEGER NOT NULL DEFAULT 0,
+      idleSince TEXT, idleAlertedAt TEXT, checkoutReason TEXT, createdAt TEXT NOT NULL)`);
+    db.exec(`CREATE TABLE IF NOT EXISTS dispatcher_alerts (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, userId INTEGER, type TEXT NOT NULL,
+      message TEXT NOT NULL, shiftDate TEXT, dedupeKey TEXT UNIQUE,
+      smsStatus TEXT NOT NULL DEFAULT 'pending', smsError TEXT, createdAt TEXT NOT NULL)`);
+    db.exec('CREATE INDEX IF NOT EXISTS idx_ds_user_date ON dispatcher_sessions(userId, shiftDate)');
+  } catch (e) { console.error('dispatcher tracking schema failed', e); }
+}
+ensureDispatcherTrackingSchema();
+function etParts(date = new Date()) {
+  const p = new Intl.DateTimeFormat('en-US', { timeZone: DISPATCH_TZ, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23', weekday: 'short' }).formatToParts(date);
+  const o = {}; for (const x of p) o[x.type] = x.value;
+  const dowMap = { Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6, Sun: 7 };
+  return { date: `${o.year}-${o.month}-${o.day}`, hour: Number(o.hour), minute: Number(o.minute), dow: dowMap[o.weekday] };
+}
+function etWallToUtc(shiftDate, hour, minute = 0) {
+  const [y, m, d] = shiftDate.split('-').map(Number);
+  let guess = Date.UTC(y, m - 1, d, hour, minute);
+  for (let i = 0; i < 3; i++) {
+    const p = etParts(new Date(guess));
+    const [py, pm, pd] = p.date.split('-').map(Number);
+    const asUtc = Date.UTC(py, pm - 1, pd, p.hour, p.minute);
+    const want = Date.UTC(y, m - 1, d, hour, minute);
+    if (asUtc === want) break;
+    guess += want - asUtc;
+  }
+  return new Date(guess);
+}
+function fmtET(iso) { return new Date(iso).toLocaleTimeString('en-US', { timeZone: DISPATCH_TZ, hour: 'numeric', minute: '2-digit' }) + ' ET'; }
+function fmtDur(ms) { const m = Math.round(ms / 60000); return m >= 60 ? Math.floor(m / 60) + 'h ' + (m % 60) + 'm' : m + 'm'; }
+function isTrackedDispatcher(u) { return !!u && u.role === 'admin' && !u.isMainAdmin && (u.adminKind || 'dispatcher') === 'dispatcher' && !!u.active; }
+async function sendOwnerSms(message) {
+  const sid = process.env.TWILIO_ACCOUNT_SID, tok = process.env.TWILIO_AUTH_TOKEN, from = process.env.TWILIO_FROM_NUMBER;
+  const to = process.env.OWNER_SMS_NUMBER || '+17187176440';
+  if (!sid || !tok || !from) return { status: 'not_configured' };
+  try {
+    const r = await fetch(`https://api.twilio.com/2010-04-01/Accounts/${sid}/Messages.json`, {
+      method: 'POST',
+      headers: { Authorization: 'Basic ' + Buffer.from(sid + ':' + tok).toString('base64'), 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ From: from, To: to, Body: message }).toString(),
+    });
+    if (!r.ok) return { status: 'failed', error: 'Twilio HTTP ' + r.status };
+    return { status: 'sent' };
+  } catch (e) { return { status: 'failed', error: String(e && e.message || e) }; }
+}
+function dispatcherAlert(user, type, message, dedupeKey) {
+  const shiftDate = etParts().date;
+  let id;
+  try {
+    id = db.prepare('INSERT INTO dispatcher_alerts (userId,type,message,shiftDate,dedupeKey,smsStatus,createdAt) VALUES (?,?,?,?,?,?,?)')
+      .run(user ? user.id : null, type, message, shiftDate, dedupeKey || null, 'pending', now()).lastInsertRowid;
+  } catch { return false; } // dedupeKey already fired
+  sendOwnerSms(message).then((r) => {
+    try { db.prepare('UPDATE dispatcher_alerts SET smsStatus=?, smsError=? WHERE id=?').run(r.status, r.error || null, id); } catch {}
+    if (r.status !== 'sent') console.log('[dispatcher-alert]', type, r.status, message);
+  }).catch(() => {});
+  return true;
+}
+function openDispatchSession(userId, shiftDate) {
+  return db.prepare("SELECT * FROM dispatcher_sessions WHERE userId=? AND shiftDate=? AND checkedOutAt IS NULL ORDER BY id DESC LIMIT 1").get(userId, shiftDate);
+}
+function checkoutDispatchSession(sess, atIso, reason, user) {
+  if (!sess || sess.checkedOutAt) return false;
+  db.prepare("UPDATE dispatcher_sessions SET checkedOutAt=?, status='out', checkoutReason=? WHERE id=? AND checkedOutAt IS NULL").run(atIso, reason, sess.id);
+  const fresh = db.prepare('SELECT * FROM dispatcher_sessions WHERE id=?').get(sess.id);
+  dispatcherAlert(user, 'checkout',
+    `LXL: ${user.name} checked out ${fmtET(atIso)} (${reason}). Active ${fmtDur(fresh.activeMs)}, idle ${fmtDur(fresh.idleMs)}.`,
+    `checkout:${sess.id}`);
+  return true;
+}
+function recordDispatcherActivity(user, active = true, source = 'heartbeat') {
+  if (!isTrackedDispatcher(user)) return null;
+  const t = new Date(), iso = t.toISOString(), shiftDate = etParts(t).date;
+  let sess = openDispatchSession(user.id, shiftDate);
+  if (!sess) {
+    const firstToday = !db.prepare('SELECT 1 FROM dispatcher_sessions WHERE userId=? AND shiftDate=? LIMIT 1').get(user.id, shiftDate);
+    const id = db.prepare('INSERT INTO dispatcher_sessions (userId,shiftDate,checkedInAt,lastActivityAt,lastHeartbeatAt,status,createdAt) VALUES (?,?,?,?,?,?,?)')
+      .run(user.id, shiftDate, iso, iso, iso, 'active', iso).lastInsertRowid;
+    sess = db.prepare('SELECT * FROM dispatcher_sessions WHERE id=?').get(id);
+    if (firstToday) dispatcherAlert(user, 'checkin', `LXL: ${user.name} checked in ${fmtET(iso)}.`, `checkin:${user.id}:${shiftDate}`);
+    return sess;
+  }
+  const dt = Math.min(Math.max(0, t - new Date(sess.lastHeartbeatAt)), 2 * 60 * 1000);
+  let activeMs = sess.activeMs, idleMs = sess.idleMs;
+  if (source !== 'login') { if (active) activeMs += dt; else idleMs += dt; }
+  let status = sess.status, idleSince = sess.idleSince, idleAlertedAt = sess.idleAlertedAt;
+  if (active) {
+    if (status === 'idle') dispatcherAlert(user, 'active_again', `LXL: ${user.name} active again ${fmtET(iso)} after idle.`, `active:${sess.id}:${sess.idleSince}`);
+    status = 'active'; idleSince = null; idleAlertedAt = null;
+  }
+  db.prepare('UPDATE dispatcher_sessions SET lastHeartbeatAt=?, lastActivityAt=?, activeMs=?, idleMs=?, status=?, idleSince=?, idleAlertedAt=? WHERE id=?')
+    .run(iso, active ? iso : sess.lastActivityAt, activeMs, idleMs, status, idleSince, idleAlertedAt, sess.id);
+  return db.prepare('SELECT * FROM dispatcher_sessions WHERE id=?').get(sess.id);
+}
+function dispatcherTrackingTick() {
+  try {
+    const t = new Date(), iso = t.toISOString(), et = etParts(t);
+    const dispatchers = db.prepare("SELECT * FROM users WHERE role='admin' AND active=1 AND (isMainAdmin IS NULL OR isMainAdmin=0) AND COALESCE(adminKind,'dispatcher')='dispatcher'").all();
+    for (const user of dispatchers) {
+      const sess = openDispatchSession(user.id, et.date);
+      // Late: Mon-Fri default, no login by 8:15 AM ET, once per day
+      if (!sess && DISPATCH_LATE_DAYS.includes(et.dow) && (et.hour > DISPATCH_SHIFT_START_H || (et.hour === DISPATCH_SHIFT_START_H && et.minute >= 15)) && et.hour < DISPATCH_SHIFT_END_H) {
+        if (!db.prepare('SELECT 1 FROM dispatcher_sessions WHERE userId=? AND shiftDate=? LIMIT 1').get(user.id, et.date))
+          dispatcherAlert(user, 'late', `LXL: ${user.name} has not checked in by ${fmtET(iso)} (shift 8 AM-6 PM ET).`, `late:${user.id}:${et.date}`);
+      }
+      if (!sess) continue;
+      const idleFor = t - new Date(sess.lastActivityAt);
+      if (idleFor >= DISPATCH_IDLE_MS && sess.status !== 'idle') {
+        const idleSince = new Date(new Date(sess.lastActivityAt).getTime() + DISPATCH_IDLE_MS).toISOString();
+        db.prepare("UPDATE dispatcher_sessions SET status='idle', idleSince=?, idleAlertedAt=? WHERE id=?").run(idleSince, iso, sess.id);
+        dispatcherAlert(user, 'idle', `LXL: ${user.name} idle 30 min (last activity ${fmtET(sess.lastActivityAt)}).`, `idle:${sess.id}:${idleSince}`);
+      }
+      const shiftEnd = etWallToUtc(et.date, DISPATCH_SHIFT_END_H);
+      if (t >= shiftEnd) {
+        if (new Date(sess.lastActivityAt) > shiftEnd)
+          dispatcherAlert(user, 'still_active', `LXL: ${user.name} still active after 6 PM ET.`, `still:${user.id}:${et.date}`);
+        checkoutDispatchSession(sess, shiftEnd.toISOString(), '6 PM ET', user);
+        continue;
+      }
+      if (t - new Date(sess.lastHeartbeatAt) > DISPATCH_STALE_MS)
+        checkoutDispatchSession(sess, sess.lastHeartbeatAt, 'tab closed / no heartbeat', user);
+    }
+    // Close prior-day open sessions at their 6 PM
+    const stale = db.prepare("SELECT s.*, u.name FROM dispatcher_sessions s JOIN users u ON u.id=s.userId WHERE s.checkedOutAt IS NULL AND s.shiftDate < ?").all(et.date);
+    for (const sess of stale) checkoutDispatchSession(sess, etWallToUtc(sess.shiftDate, DISPATCH_SHIFT_END_H).toISOString(), '6 PM ET', { id: sess.userId, name: sess.name });
+  } catch (e) { console.error('[dispatcher-tracking] tick failed', e); }
+}
+setInterval(dispatcherTrackingTick, 60 * 1000);
+app.post('/api/dispatcher-activity', (req, res) => {
+  // Auth via Bearer, or token in body for sendBeacon tab-close
+  let user = null, token = null;
+  const m = /^Bearer\s+(.+)$/.exec(req.headers.authorization || '');
+  token = m ? m[1] : (req.body && req.body.token);
+  if (token) user = db.prepare('SELECT u.* FROM sessions s JOIN users u ON u.id=s.userId WHERE s.token=?').get(token);
+  if (!user || !user.active) return err(res, 401, 'Authentication required');
+  if (!isTrackedDispatcher(user)) return res.json({ ok: true, tracked: false });
+  const sess = recordDispatcherActivity(user, req.body && req.body.active === false ? false : true, 'heartbeat');
+  if (req.body && req.body.closing && sess) checkoutDispatchSession(sess, new Date().toISOString(), 'tab closed', user);
+  res.json({ ok: true, tracked: true, status: sess ? sess.status : null });
+});
+app.get('/api/admin/dispatcher-tracking', auth, requireAdmin, (req, res) => {
+  if (!(req.user.isMainAdmin || req.user.adminKind === 'admin')) return err(res, 403, 'Owner only');
+  dispatcherTrackingTick();
+  const et = etParts();
+  const monday = new Date(etWallToUtc(et.date, 0)); monday.setUTCDate(monday.getUTCDate() - (et.dow - 1));
+  const weekStart = etParts(monday).date;
+  const dispatchers = db.prepare("SELECT * FROM users WHERE role='admin' AND active=1 AND (isMainAdmin IS NULL OR isMainAdmin=0) AND COALESCE(adminKind,'dispatcher')='dispatcher' ORDER BY name").all();
+  const rows = dispatchers.map((u) => {
+    const today = db.prepare('SELECT * FROM dispatcher_sessions WHERE userId=? AND shiftDate=? ORDER BY id').all(u.id, et.date);
+    const week = db.prepare('SELECT COALESCE(SUM(activeMs),0) a, COALESCE(SUM(idleMs),0) i FROM dispatcher_sessions WHERE userId=? AND shiftDate>=? AND shiftDate<=?').get(u.id, weekStart, et.date);
+    const open = today.find((s) => !s.checkedOutAt);
+    return {
+      id: u.id, name: u.name, email: u.email,
+      status: open ? open.status : (today.length ? 'out' : 'not_in'),
+      checkedInAt: today.length ? today[0].checkedInAt : null,
+      checkedOutAt: !open && today.length ? today[today.length - 1].checkedOutAt : null,
+      lastActivityAt: open ? open.lastActivityAt : (today.length ? today[today.length - 1].lastActivityAt : null),
+      todayActiveMs: today.reduce((a, s) => a + s.activeMs, 0),
+      todayIdleMs: today.reduce((a, s) => a + s.idleMs, 0),
+      weekActiveMs: week.a, weekIdleMs: week.i,
+    };
+  });
+  const alerts = db.prepare('SELECT a.*, u.name AS userName FROM dispatcher_alerts a LEFT JOIN users u ON u.id=a.userId ORDER BY a.id DESC LIMIT 50').all();
+  res.json({ ok: true, shift: '8 AM-6 PM ET', lateDays: DISPATCH_LATE_DAYS, smsConfigured: !!(process.env.TWILIO_ACCOUNT_SID && process.env.TWILIO_AUTH_TOKEN && process.env.TWILIO_FROM_NUMBER), dispatchers: rows, alerts });
+});
 
 app.use((_req, res) => err(res, 404, 'Not found'));
 
