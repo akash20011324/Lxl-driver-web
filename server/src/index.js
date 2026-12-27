@@ -3798,7 +3798,16 @@ admin.get('/cashflow/trucks-weekly', async (req, res) => {
     .map((e) => ({ direction: e.direction, date: e.date, category: e.category, amountCents: e.amountCents, truckId: e.truckId ?? null, loadId: e.loadId ?? null }));
   const tw = truckRangeFor(week, entries, deadheadWeekMap);
   const allWin = db.prepare('SELECT direction, date, category, amountCents FROM cash_entries WHERE date >= ? AND date <= ?').all(entryRange.start, entryRange.end);
-  res.json({ week: { start: week.start, end: week.end }, truckWeekly: tw.trucks, weekFuelTotalCents: tw.fuelTotalCents, weekRecon: weekReconFor(week, agg.all, tw.trucks), weekRecon: weekReconFor(week, [...allWin, ...provisionalBankEntries()], tw.trucks) });
+  // Approved advances are operating out in the main Cash Flow payload
+  // (cashAllEntries) — include them here too so Prev/Next week shows
+  // the same weekly company profit as the initial page load.
+  const advanceWin = db.prepare(
+    `SELECT amountCents, decidedAt FROM requests
+     WHERE type = 'advance' AND status = 'approved' AND amountCents IS NOT NULL
+       AND substr(decidedAt, 1, 10) >= ? AND substr(decidedAt, 1, 10) <= ?`,
+  ).all(entryRange.start, entryRange.end)
+    .map((a) => ({ direction: 'out', date: String(a.decidedAt || '').slice(0, 10), category: 'Driver advance', amountCents: a.amountCents }));
+  res.json({ week: { start: week.start, end: week.end }, truckWeekly: tw.trucks, weekFuelTotalCents: tw.fuelTotalCents, weekRecon: weekReconFor(week, [...allWin, ...advanceWin, ...provisionalBankEntries()], tw.trucks) });
 });
 
 // Cheap change signature for the 10s live refresh: counts/max ids only,
@@ -4002,6 +4011,10 @@ admin.get('/cashflow', async (req, res) => {
       throughDate: new Date().toISOString().slice(0, 10) },
     trucks: trucksOut, loads, totals, truckMonthly: tm.trucks, monthFuelTotalCents: tm.monthFuelTotalCents,
     week: { start: week.start, end: week.end }, truckWeekly: tw.trucks, weekFuelTotalCents: tw.fuelTotalCents,
+    // Weekly Unallocated reconciliation (same block the Prev/Next
+    // endpoint returns) — without this the initial Cash Flow load
+    // rendered an empty weekly recon div (owner, 2026-12-27).
+    weekRecon: weekReconFor(week, agg.all, tw.trucks),
   });
 });
 admin.get('/cashflow/report.csv', async (req, res) => {
