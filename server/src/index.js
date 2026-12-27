@@ -1726,11 +1726,11 @@ async function syncRelayTransactions() {
       };
     }
     const insert = db.prepare(
-      `INSERT OR IGNORE INTO relay_transactions
+      `INSERT INTO relay_transactions
         (transaction_id, created_at, driver_integration_id, driver_id, driver_name, truck_number,
          merchant_name, location_name, city, state, store_number, total_paid, total_retail,
          total_saved, cash_advance, is_direct_bill, fuel_code_type, items, raw, imported_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(transaction_id) DO UPDATE SET created_at=excluded.created_at, driver_id=excluded.driver_id, truck_number=excluded.truck_number, total_paid=excluded.total_paid, total_retail=excluded.total_retail, cash_advance=excluded.cash_advance, items=excluded.items, raw=excluded.raw`,
     );
     let added = 0;
     for (const tx of list) {
@@ -3515,7 +3515,7 @@ function ensureBankPendingColumns() {
 function cashAllEntries() {
   const entryRows = db.prepare('SELECT direction, date, category, amountCents, truckId, loadId FROM cash_entries').all();
   const entries = entryRows.map((e) => ({
-    direction: e.direction, date: e.date, category: e.category, amountCents: e.amountCents,
+    direction: e.direction, date: e.date, category: normalizeCategory(e.category), amountCents: e.amountCents,
     truckId: e.truckId ?? null, loadId: e.loadId ?? null,
   }));
   const advanceRows = db.prepare(
@@ -3606,7 +3606,16 @@ function bookedMonthCents(monthParam) {
 // driver pay). It stays visible as cash out / in cash net, but is
 // excluded from monthly and all-time operating profit.
 const LOAN_REPAYMENT_CATEGORY = 'Loan repayment';
+const DEPOSIT_CATEGORY = 'Truck deposit';
 const isLoanRepayment = (e) => e.direction === 'out' && e.category === LOAN_REPAYMENT_CATEGORY;
+const isDeposit = (e) => e.direction === 'out' && e.category === DEPOSIT_CATEGORY;
+// Non-operating cash out: loan principal + truck deposits. Cash out,
+// excluded from operating profit, shown separately (owner 2026-12-27:
+// $1,000 PTG Oklahoma = third-truck deposit, not Tolls).
+const isNonOperating = (e) => isLoanRepayment(e) || isDeposit(e);
+// Category normalization: bank/manual variants must land in one bucket.
+const CATEGORY_ALIASES = { maintenance:'Maintenance', repairs:'Repairs', tolls:'Tolls', parking:'Parking', insurance:'Insurance', 'driver pay':'Driver pay', 'dispatch pay':'Dispatch pay', 'truck payment':'Truck payment', 'trailer rental':'Trailer rental', 'office expenses':'Office expenses', 'loan repayment':LOAN_REPAYMENT_CATEGORY, 'truck deposit':DEPOSIT_CATEGORY, deposit:DEPOSIT_CATEGORY, fuel:'Fuel (Pilot weekly)', 'fuel (pilot weekly)':'Fuel (Pilot weekly)', 'factoring payment':'Factoring payment', 'broker payment':'Broker payment', other:'Other' };
+const normalizeCategory = (c) => CATEGORY_ALIASES[String(c||'').trim().toLowerCase()] || String(c||'Other').trim();
 
 // The same money must never enter the books twice from two sources:
 // an OTR schedule imported from Outlook AND the bank BOLT deposit,
@@ -3637,12 +3646,14 @@ function cashEntryTwin(direction, category, amountCents, date, otherSource) {
 // load's month; truck-only entries follow their own date.
 function truckCostCents(entries, truckId, loadIds, range, cats, exclude) {
   return entries.filter((e) => {
-    if (e.direction !== 'out') return false;
-    if (cats ? !cats.includes(e.category) : exclude(e.category)) return false;
-    if (e.loadId != null && loadIds.has(e.loadId)) return true;
+    const cat = normalizeCategory(e.category);
+    if (cats ? !cats.includes(cat) : exclude(cat)) return false;
+    // Single attribution: a load-tagged entry belongs to that load's
+    // truck/period only; never also via truck+date (double month).
+    if (e.loadId != null) return loadIds.has(e.loadId);
     if (e.truckId !== truckId) return false;
     return !range || ((e.date || '') >= range.start && (e.date || '') <= range.end);
-  }).reduce((sum, e) => sum + e.amountCents, 0);
+  }).reduce((sum, e) => sum + (e.direction === 'in' ? -e.amountCents : e.amountCents), 0); // refunds net
 }
 
 // Month (YYYY-MM) as an inclusive pickup-date range.
@@ -3725,7 +3736,7 @@ function truckRangeFor(range, entries, deadheadByDriver) {
     const driverPayCents = Math.round((periodLoadMiles + periodDeadheadMiles) * DRIVER_PAY_PER_MILE_CENTS);
     const maintCents = truckCostCents(entries, t.id, loadIds, entryRange, ['Maintenance', 'Repairs'], null)
       + trips.reduce((s, x) => s + (x.receiptMaintCents || 0), 0);
-    const knownM = new Set(['Driver pay', 'Maintenance', 'Repairs', LOAN_REPAYMENT_CATEGORY]);
+    const knownM = new Set(['Driver pay', 'Maintenance', 'Repairs', LOAN_REPAYMENT_CATEGORY, DEPOSIT_CATEGORY]);
     const otherCents = truckCostCents(entries, t.id, loadIds, entryRange, null, (c) => knownM.has(c) || c.startsWith('Fuel'))
       + trips.reduce((s, x) => s + (x.receiptOtherCents || 0), 0);
     const costs = fuelCents + driverPayCents + maintCents + otherCents;
@@ -3751,6 +3762,23 @@ function fixedMonthsThrough(f, throughMonth) {
   return (ty - sy) * 12 + (tm - sm) + 1;
 }
 
+// Weekly reconciliation: combined contribution minus actual weekly
+// bank operating categories (Tue-Mon window) = weekly company profit
+// BEFORE fixed monthly payments (no invented weekly allocation).
+function weekReconFor(week, allEntries, trucks) {
+  const inWin = (e) => (e.date||'') >= week.entryStart && (e.date||'') <= week.end;
+  const out = allEntries.filter((e) => e.direction==='out' && !isNonOperating(e) && inWin(e));
+  const cat = {}; out.forEach((e)=>{const c=normalizeCategory(e.category); cat[c]=(cat[c]||0)+e.amountCents;});
+  const sum=(k)=>trucks.reduce((a,t)=>a+(t[k]||0),0);
+  const bookedCents = sum('revenueCents');
+  const operatingOutCents = out.reduce((a,e)=>a+e.amountCents,0);
+  const companyProfitCents = bookedCents - operatingOutCents;
+  const combinedCents = sum('profitCents');
+  return { bookedCents, operatingOutCents, companyProfitCents, combinedCents, unallocatedCents: combinedCents-companyProfitCents, categories: cat,
+    fuelBasisCents:(cat['Fuel (Pilot weekly)']||0)-sum('fuelCents'), payBasisCents:(cat['Driver pay']||0)-sum('driverPayCents'),
+    maintUnallocCents:((cat['Maintenance']||0)+(cat['Repairs']||0))-sum('maintCents'),
+    otherUnallocCents:((cat['Other']||0)+(cat['Tolls']||0)+(cat['Parking']||0)+(cat['Office expenses']||0)+(cat['Insurance']||0))-sum('otherCents') };
+}
 // Weekly Trucks only (owner, 2026-12-22): Prev/Next must not refetch
 // the whole Cash Flow page (monthly + all-time + deadhead history took
 // 30-60s and blanked the page). This computes just the Mon-Mon week:
@@ -3769,7 +3797,8 @@ admin.get('/cashflow/trucks-weekly', async (req, res) => {
   ).all(entryRange.start, entryRange.end, week.start, week.end)
     .map((e) => ({ direction: e.direction, date: e.date, category: e.category, amountCents: e.amountCents, truckId: e.truckId ?? null, loadId: e.loadId ?? null }));
   const tw = truckRangeFor(week, entries, deadheadWeekMap);
-  res.json({ week: { start: week.start, end: week.end }, truckWeekly: tw.trucks, weekFuelTotalCents: tw.fuelTotalCents });
+  const allWin = db.prepare('SELECT direction, date, category, amountCents FROM cash_entries WHERE date >= ? AND date <= ?').all(entryRange.start, entryRange.end);
+  res.json({ week: { start: week.start, end: week.end }, truckWeekly: tw.trucks, weekFuelTotalCents: tw.fuelTotalCents, weekRecon: weekReconFor(week, agg.all, tw.trucks), weekRecon: weekReconFor(week, [...allWin, ...provisionalBankEntries()], tw.trucks) });
 });
 
 // Cheap change signature for the 10s live refresh: counts/max ids only,
@@ -3855,8 +3884,9 @@ admin.get('/cashflow', async (req, res) => {
     return [...m.entries()].map(([category, amountCents]) => ({ category, amountCents })).sort((a, b) => b.amountCents - a.amountCents);
   };
   const monthIn = groupBy(agg.all.filter((e) => e.direction === 'in' && inMonth(e)));
-  const monthLoanCents = agg.all.filter((e) => isLoanRepayment(e) && inMonth(e)).reduce((s, e) => s + e.amountCents, 0);
-  let monthOut = groupBy(agg.all.filter((e) => e.direction === 'out' && !isLoanRepayment(e) && inMonth(e)));
+  const monthLoanCents = agg.all.filter((e) => isNonOperating(e) && inMonth(e)).reduce((s, e) => s + e.amountCents, 0);
+  const monthDepositCents = agg.all.filter((e) => isDeposit(e) && inMonth(e)).reduce((s, e) => s + e.amountCents, 0);
+  let monthOut = groupBy(agg.all.filter((e) => e.direction === 'out' && !isNonOperating(e) && inMonth(e)));
   for (const f of fixed) if (fixedMonthsThrough(f, monthParam) > 0) monthOut.push({ category: f.category, amountCents: f.amountCents, fixed: true });
   // One box per category (owner, 2026-11-17): fixed payments merge
   // into their category group instead of showing as separate tiles —
@@ -3911,7 +3941,7 @@ admin.get('/cashflow', async (req, res) => {
     // silently dropped older entries when summed from the capped list.
     const maintCents = truckCostCents(agg.entries, t.id, loadIds, null, ['Maintenance', 'Repairs'], null)
       + trips.reduce((s, x) => s + (x.receiptMaintCents || 0), 0);
-    const known = new Set(['Driver pay', 'Maintenance', 'Repairs', LOAN_REPAYMENT_CATEGORY]);
+    const known = new Set(['Driver pay', 'Maintenance', 'Repairs', LOAN_REPAYMENT_CATEGORY, DEPOSIT_CATEGORY]);
     const otherCents = truckCostCents(agg.entries, t.id, loadIds, null, null, (c) => known.has(c) || c.startsWith('Fuel'))
       + trips.reduce((s, x) => s + (x.receiptOtherCents || 0), 0);
     const costs = fuelCents + driverPayCents + maintCents + otherCents;
@@ -3952,20 +3982,21 @@ admin.get('/cashflow', async (req, res) => {
   // "booked - out" alone showed -$64k while net cash was positive
   // (owner, 2026-12-22). Factoring received is the cash form of
   // booked revenue, so other income = received - factoring.
-  const loanRepaymentCents = agg.all.filter(isLoanRepayment).reduce((s, e) => s + e.amountCents, 0);
+  const loanRepaymentCents = agg.all.filter(isNonOperating).reduce((s, e) => s + e.amountCents, 0);
+  const depositCents = agg.all.filter(isDeposit).reduce((s, e) => s + e.amountCents, 0);
   const factoringReceivedCents = agg.all.filter((e) => e.direction === 'in' && e.category === 'Factoring payment').reduce((s, e) => s + e.amountCents, 0);
   const otherIncomeCents = receivedCents - factoringReceivedCents;
   const unpricedLoadsAllTime = db.prepare(`SELECT COUNT(*) AS n FROM loads l ${RC_RATE_JOIN} WHERE l.status != 'cancelled' AND rc.id IS NULL`).get().n;
   res.json({
     bookedCents: rcTotal, receivedCents, outCents: outCentsTotal, netCents: receivedCents - outCentsTotal,
-    operatingProfitCents: rcTotal + otherIncomeCents - (outCentsTotal - loanRepaymentCents), loanRepaymentCents,
+    operatingProfitCents: rcTotal + otherIncomeCents - (outCentsTotal - loanRepaymentCents), loanRepaymentCents, depositCents,
     factoringReceivedCents, otherIncomeCents, unpricedLoadsAllTime, weekly, bankBalance,
     entries: all.slice(0, 60), fixed,
     bankPending: db.prepare("SELECT * FROM bank_transactions WHERE status = 'pending' ORDER BY date DESC, id DESC LIMIT 40").all()
       .map((t) => ({ id: t.id, date: t.date, name: t.name, amountCents: t.amountCents, direction: t.direction, plaidPending: !!t.plaidPending })),
-    month: { key: monthParam, inGroups: monthIn, outGroups: monthOut, inTotalCents: monthInTotal, outTotalCents: monthOutTotal, loanRepaymentCents: monthLoanCents, cashOutTotalCents: monthOutTotal + monthLoanCents, bookedCents: monthBookedCents, profitCents: monthBookedCents - monthOutTotal, cashProfitCents: monthInTotal - monthOutTotal - monthLoanCents,
+    month: { key: monthParam, inGroups: monthIn, outGroups: monthOut, inTotalCents: monthInTotal, outTotalCents: monthOutTotal, loanRepaymentCents: monthLoanCents, depositCents: monthDepositCents, cashOutTotalCents: monthOutTotal + monthLoanCents, bookedCents: monthBookedCents, profitCents: monthBookedCents - monthOutTotal, cashProfitCents: monthInTotal - monthOutTotal - monthLoanCents,
       pendingInCents: (agg.provisional || []).filter((e) => e.direction === 'in' && inMonth(e)).reduce((s2, e) => s2 + e.amountCents, 0),
-      pendingOutCents: (agg.provisional || []).filter((e) => e.direction === 'out' && !isLoanRepayment(e) && inMonth(e)).reduce((s2, e) => s2 + e.amountCents, 0),
+      pendingOutCents: (agg.provisional || []).filter((e) => e.direction === 'out' && !isNonOperating(e) && inMonth(e)).reduce((s2, e) => s2 + e.amountCents, 0),
       pendingCount: (agg.provisional || []).filter((e) => inMonth(e)).length,
       isCurrentMonth: monthParam === new Date().toISOString().slice(0, 7),
       throughDate: new Date().toISOString().slice(0, 10) },
@@ -4011,15 +4042,15 @@ admin.get('/cashflow/report.csv', async (req, res) => {
     L.push([q('Booked (rate cons)'), q(money(rcTotal))].join(','));
     L.push(['Other income (broker/other, not in booked)', money(otherIn)].map(q).join(','));
     L.push(['Unpriced loads (no rate con, not in booked)', String(unpricedN)].map(q).join(','));
-    const loanT = all.filter(isLoanRepayment).reduce((s, e) => s + e.amountCents, 0);
-    if (loanT) L.push(['Loan repayment (principal, cash out, not in profit)', money(loanT)].map(q).join(','));
+    const loanT = all.filter(isNonOperating).reduce((s, e) => s + e.amountCents, 0);
+    if (loanT) L.push(['Loan repayment + truck deposit (cash out, not in profit)', money(loanT)].map(q).join(','));
     L.push([q('Profit (booked + other income - operating out)'), q(money(rcTotal + otherIn - (outT - loanT)))].join(','));
     L.push([q('Cash net (received - out)'), q(money(inT - outT))].join(','));
   } else if (section === 'monthly') {
     const inMonth = (e) => (e.date || '').startsWith(monthParam);
     const mIn = cashGroupBy(all.filter((e) => e.direction === 'in' && inMonth(e)));
-    const loanM = all.filter((e) => isLoanRepayment(e) && inMonth(e)).reduce((s, e) => s + e.amountCents, 0);
-    const mOutRaw = cashGroupBy(all.filter((e) => e.direction === 'out' && !isLoanRepayment(e) && inMonth(e)));
+    const loanM = all.filter((e) => isNonOperating(e) && inMonth(e)).reduce((s, e) => s + e.amountCents, 0);
+    const mOutRaw = cashGroupBy(all.filter((e) => e.direction === 'out' && !isNonOperating(e) && inMonth(e)));
     for (const f of fixed) if (fixedMonthsThrough(f, monthParam) > 0) mOutRaw.push({ category: f.category, amountCents: f.amountCents, fixed: true });
     const mOutMap = new Map();
     for (const g of mOutRaw) {
@@ -4043,9 +4074,9 @@ admin.get('/cashflow/report.csv', async (req, res) => {
     L.push(['Total out', money(outT)].map(q).join(','));
     const bookedM = bookedMonthCents(monthParam);
     L.push(['Booked revenue (rate cons, pickup month)', money(bookedM)].map(q).join(','));
-    if (loanM) L.push(['Loan repayment (principal, cash out, not in profit)', money(loanM)].map(q).join(','));
+    if (loanM) L.push(['Loan repayment + truck deposit (cash out, not in profit)', money(loanM)].map(q).join(','));
     const pend = (all.filter((e) => e.pending && inMonth(e)));
-    const pendOut = pend.filter((e) => e.direction === 'out' && !isLoanRepayment(e)).reduce((s2, e) => s2 + e.amountCents, 0);
+    const pendOut = pend.filter((e) => e.direction === 'out' && !isNonOperating(e)).reduce((s2, e) => s2 + e.amountCents, 0);
     const pendIn = pend.filter((e) => e.direction === 'in').reduce((s2, e) => s2 + e.amountCents, 0);
     if (pend.length) L.push(['Pending bank transactions included above (in / out, ' + pend.length + ' txns)', money(pendIn) + ' / ' + money(pendOut)].map(q).join(','));
     if (monthParam === new Date().toISOString().slice(0, 7))
@@ -4061,7 +4092,7 @@ admin.get('/cashflow/report.csv', async (req, res) => {
     L.push(q(weeklySection
       ? 'Fuel note: weekly fuel is the fuel receipts uploaded on the week\'s loads (plus load-tagged Fuel entries deduped against those receipts); blank-amount receipts count $0. Non-fuel receipts (tolls/wash/other) are in Other, repairs receipts in Maintenance. Revenue is booked rate-con revenue for loads delivered Tue through the following Mon (Monday delivery closes the week), active loads included.'
       : 'Fuel note: per-truck fuel is Relay fuel for the driver in the period (Relay is the Pilot fuel; receipts/Pilot bill are the same purchases, counted once) — fuel-category receipts only in periods with no Relay. Company Cash Flow fuel is the Pilot weekly bill; never add the two views. Non-fuel receipts (tolls/wash/other) are in Other, repairs receipts in Maintenance. Revenue is booked rate-con revenue for loads picked up in the month, active loads included.'));
-    L.push(['Truck', 'Loads', 'Revenue', weeklySection ? 'Fuel (receipts on loads)' : 'Fuel (Relay)', 'Driver pay', 'Maintenance and repairs', 'Other', 'Profit', 'Margin'].map(q).join(','));
+    L.push(['Truck', 'Loads', 'Revenue', weeklySection ? 'Fuel (receipts on loads)' : 'Fuel (Relay)', 'Driver pay', 'Maintenance and repairs', 'Other', 'Contribution', 'Margin'].map(q).join(','));
     for (const t of tm.trucks) L.push(['Truck ' + t.unitNumber, t.loadsInPeriod != null ? t.loadsInPeriod : t.loadsInMonth, money(t.revenueCents), money(t.fuelCents), money(t.driverPayCents), money(t.maintCents), money(t.otherCents), money(t.profitCents), t.revenueCents ? Math.round((t.profitCents / t.revenueCents) * 100) + '%' : ''].map(q).join(','));
     L.push('');
     L.push(q('Trips'));
@@ -6330,11 +6361,11 @@ function relayFuelTotal(driverId, range) {
   let txs;
   try {
     txs = range
-      ? db.prepare("SELECT created_at, total_paid, cash_advance FROM relay_transactions WHERE driver_id = ? AND total_paid > 0 AND substr(created_at, 1, 10) >= ? AND substr(created_at, 1, 10) <= ? ORDER BY created_at").all(driverId, range.start, range.end)
-      : db.prepare("SELECT created_at, total_paid, cash_advance FROM relay_transactions WHERE driver_id = ? AND total_paid > 0 ORDER BY created_at").all(driverId);
+      ? db.prepare("SELECT created_at, total_paid, cash_advance FROM relay_transactions WHERE driver_id = ? AND substr(created_at, 1, 10) >= ? AND substr(created_at, 1, 10) <= ? ORDER BY created_at").all(driverId, range.start, range.end)
+      : db.prepare("SELECT created_at, total_paid, cash_advance FROM relay_transactions WHERE driver_id = ? ORDER BY created_at").all(driverId);
   } catch { return { cents: 0, count: 0, firstDate: null }; } // table absent on a fresh DB
   let cents = 0;
-  for (const tx of txs) cents += Math.max(0, Math.round(((tx.total_paid || 0) - (tx.cash_advance || 0)) * 100));
+  for (const tx of txs) cents += Math.round(((tx.total_paid || 0) - (tx.cash_advance || 0)) * 100); // negative corrections net
   return { cents, count: txs.length, firstDate: txs.length ? String(txs[0].created_at).slice(0, 10) : null };
 }
 
@@ -6474,8 +6505,25 @@ function tripProfitParts(trip, fuelSource) {
   const fuelCents = fuelSource === 'relay' ? 0
     : receipts.fuelCents + (fuelSource === 'weekly-receipts' ? loadFuelEntryCents(trip.loadId) : 0);
   const driverPayCents = typeof trip.miles === 'number' && trip.miles > 0 ? Math.round(trip.miles * DRIVER_PAY_PER_MILE_CENTS) : 0;
-  const entryOther = db.prepare("SELECT COALESCE(SUM(amountCents), 0) AS s FROM cash_entries WHERE loadId = ? AND direction = 'out' AND category NOT LIKE 'Fuel%' AND category NOT IN ('Driver pay', 'Maintenance', 'Repairs')").get(trip.loadId).s;
-  const entryMaint = db.prepare("SELECT COALESCE(SUM(amountCents), 0) AS s FROM cash_entries WHERE loadId = ? AND direction = 'out' AND category IN ('Maintenance', 'Repairs')").get(trip.loadId).s;
+  // Entry-vs-receipt dedupe (maint/other, like fuel): same load +
+  // same amount + entry date within 3 days of receipt upload = same
+  // purchase entered twice, count once. Refunds (in) net.
+  const dedupedEntryCents = (cats, receiptSql) => {
+    const rows = db.prepare('SELECT id, date, amountCents, direction, category FROM cash_entries WHERE loadId = ? ORDER BY id').all(trip.loadId)
+      .filter((e) => cats(normalizeCategory(e.category)));
+    const docs = db.prepare(`SELECT d.id, d.amountCents, substr(d.createdAt,1,10) AS day FROM documents d WHERE d.loadId = ? AND d.kind IN ('fuel_receipt','receipt') AND ${receiptSql} AND d.amountCents > 0 ORDER BY d.id`).all(trip.loadId);
+    const used = new Set(); let cents = 0;
+    for (const e of rows) {
+      if (e.direction === 'out') {
+        const twin = docs.find((d) => !used.has(d.id) && d.amountCents === e.amountCents && Math.abs((Date.parse(e.date)-Date.parse(d.day))/86400000) <= 3);
+        if (twin) { used.add(twin.id); continue; }
+        cents += e.amountCents;
+      } else cents -= e.amountCents;
+    }
+    return cents;
+  };
+  const entryMaint = dedupedEntryCents((c) => c==='Maintenance'||c==='Repairs', `NOT ${FUEL_RECEIPT_SQL} AND ${MAINT_RECEIPT_SQL}`);
+  const entryOther = dedupedEntryCents((c) => !c.startsWith('Fuel') && !['Driver pay','Maintenance','Repairs',LOAN_REPAYMENT_CATEGORY,DEPOSIT_CATEGORY].includes(c), `NOT ${FUEL_RECEIPT_SQL} AND NOT ${MAINT_RECEIPT_SQL}`);
   const otherCents = entryOther + receipts.otherCents;
   const maintCents = entryMaint + receipts.maintCents;
   return {
@@ -14448,6 +14496,19 @@ function refileRepairsReceipt20261201() {
 // (principal: cash out, excluded from operating profit) and clear
 // any learned bank rule that would auto-file Zelle-to-Arsh as
 // Driver pay again. Idempotent: after the move nothing matches.
+function recategorizePtgDeposit20261227() {
+  try {
+    db.prepare('CREATE TABLE IF NOT EXISTS one_off_jobs (name TEXT PRIMARY KEY, doneAt TEXT)').run();
+    if (db.prepare('SELECT name FROM one_off_jobs WHERE name = ?').get('ptg-deposit-2026-12-27')) return;
+    const rows = db.prepare(`SELECT id, date, amountCents, note, category FROM cash_entries WHERE id = 767 AND direction='out' AND amountCents = 100000`).all();
+    for (const r of rows) {
+      db.prepare('UPDATE cash_entries SET category = ?, note = ? WHERE id = ?')
+        .run(DEPOSIT_CATEGORY, String(r.note||'') + ' — third-truck deposit (owner confirmed 2026-12-27; was ' + r.category + ')', r.id);
+      console.log(`[DEPOSIT-FIX] entry ${r.id} ${r.date} $1000 ${r.category} -> Truck deposit`);
+    }
+    db.prepare('INSERT INTO one_off_jobs (name, doneAt) VALUES (?, ?)').run('ptg-deposit-2026-12-27', now());
+  } catch (e) { console.error('[DEPOSIT-FIX] failed', e); }
+}
 function recategorizeArshLoanRepayment20261222() {
   try {
     db.prepare('CREATE TABLE IF NOT EXISTS one_off_jobs (name TEXT PRIMARY KEY, doneAt TEXT)').run();
@@ -14543,6 +14604,7 @@ app.listen(PORT, () => {
   repairImportedLoadData();
   refileRepairsReceipt20261201();
   recategorizeArshLoanRepayment20261222();
+  recategorizePtgDeposit20261227();
   setupDispatchFixedPay20261222();
   // Relay fuel-transaction sync: once on boot, then every 30 minutes.
   // A quiet no-op unless RELAY_API_KEY is set in the environment.

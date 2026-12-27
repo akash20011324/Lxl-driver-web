@@ -4672,6 +4672,23 @@ function cfWeekLabelFor(start, end) {
 function cfTruckWeekRowsHtml(stats) {
   return (stats || []).map((t) => '<tr><td><strong>' + esc(t.unitNumber) + '</strong></td><td class="n">' + (t.loadsInPeriod != null ? t.loadsInPeriod : (t.trips ? t.trips.length : 0)) + '</td><td class="n">' + fmtMoney(t.revenueCents) + '</td><td class="n">' + fmtMoney(t.fuelCents) + '</td><td class="n">' + fmtMoney(t.driverPayCents) + '</td><td class="n">' + fmtMoney(t.maintCents) + '</td><td class="n">' + fmtMoney(t.otherCents) + '</td><td class="n" style="color:' + (t.profitCents >= 0 ? '#4ade80' : '#f87171') + ';font-weight:800">' + fmtMoney(t.profitCents) + '</td><td class="n">' + (t.revenueCents ? Math.round((t.profitCents / t.revenueCents) * 100) + '%' : '—') + '</td></tr>').join('');
 }
+function cfWeekReconHtml(r) {
+  if (!r) return '';
+  const row = (label, cents, bold) => '<div class="cf-row"><div class="cf-row-main">' + (bold ? '<strong>' + label + '</strong>' : label) + '</div><span class="cf-amt ' + (cents >= 0 ? 'in' : 'out') + '">' + (cents >= 0 ? '+' : '−') + fmtMoney(Math.abs(cents)) + '</span></div>';
+  const lines = [
+    ['Fuel basis difference (Pilot weekly bank − fuel receipts in truck rows)', r.fuelBasisCents],
+    ['Driver pay basis difference (bank pay − mileage pay in truck rows)', r.payBasisCents],
+    ['Unallocated maintenance/repairs (bank − receipt maint. in truck rows)', r.maintUnallocCents],
+    ['Unallocated tolls/other/parking/office/insurance (bank − receipt other in truck rows)', r.otherUnallocCents],
+  ];
+  const residual = r.unallocatedCents - lines.reduce((a,l)=>a+l[1],0);
+  if (residual) lines.push(['Other company categories not in truck rows', residual]);
+  return '<div class="cf-truck-recon">' + row('Combined truck contribution', r.combinedCents, true) +
+    lines.map((l)=>row('Less: '+esc(l[0]), -l[1], false)).join('') +
+    row('Unallocated / company costs total', -r.unallocatedCents, true) +
+    row('Company profit — week (before fixed monthly payments)', r.companyProfitCents, true) +
+    '<p class="small muted">* Contribution = revenue by delivery − fuel receipts on the week\'s loads − mileage pay − receipt maintenance/other. Fixed monthly truck/trailer/dispatch payments are monthly, not allocated to a week.</p></div>';
+}
 let cfNavBusy = false;
 async function cfShiftWeek(delta) {
   if (cfNavBusy) return; // double-tap must not queue stale renders
@@ -4700,7 +4717,7 @@ async function cfShiftWeek(delta) {
     if (d && d.week && d.week.start) cfWeekKey = d.week.start;
     else cfWeekKey = target;
     label.textContent = cfWeekLabelFor(d.week.start, d.week.end);
-    rows.innerHTML = cfTruckWeekRowsHtml(d.truckWeekly);
+    rows.innerHTML = cfTruckWeekRowsHtml(d.truckWeekly); const wr=document.getElementById('cfWeekRecon'); if (wr) wr.innerHTML = cfWeekReconHtml(d.weekRecon);
     const dl = document.getElementById('cfDlTrucksWeekly');
     if (dl) dl.textContent = '⬇ Download per-truck ' + label.textContent + ' report (CSV)';
   } catch (e) {
@@ -4811,7 +4828,7 @@ async function viewCashflow(main) {
   const bankCats = (dir, name) => {
     const opts = dir === 'in'
       ? ['Factoring payment', 'Broker payment', 'Other']
-      : ['Fuel (Pilot weekly)', 'Tolls', 'Parking', 'Maintenance', 'Repairs', 'Driver pay', 'Dispatch pay', 'Truck payment', 'Trailer rental', 'Insurance', 'Office expenses', 'Other'];
+      : ['Fuel (Pilot weekly)', 'Tolls', 'Parking', 'Maintenance', 'Repairs', 'Driver pay', 'Dispatch pay', 'Truck payment', 'Trailer rental', 'Insurance', 'Office expenses', 'Loan repayment', 'Truck deposit', 'Other'];
     const sel = bankSuggest(name, dir);
     return opts.map((o) => '<option' + (o === sel ? ' selected' : '') + '>' + o + '</option>').join('');
   };
@@ -4837,7 +4854,7 @@ async function viewCashflow(main) {
   const mtd = !!mo.isCurrentMonth;
   const pendNote = mo.pendingCount ? 'incl. pending bank ' + fmtMoney(mo.pendingOutCents || 0) + ' out' + (mo.pendingInCents ? ' / ' + fmtMoney(mo.pendingInCents) + ' in' : '') + ' (' + mo.pendingCount + ' txns)' : '';
   const kpiWall = cf6Tile('Revenue booked — ' + monthName, mo.bookedCents != null ? mo.bookedCents : mo.inTotalCents, 'pos', 'Cash received ' + fmtMoney(mo.inTotalCents) + (mtd ? ' · booked incl. loads through month-end' : '')) +
-    cf6Tile('Money out — ' + monthName + (mtd ? ' (to date)' : ''), mo.outTotalCents, 'neg', [pendNote, mo.loanRepaymentCents ? '+ loan repayment ' + fmtMoney(mo.loanRepaymentCents) + ' (cash out, not in profit)' : ''].filter(Boolean).join(' · ')) +
+    cf6Tile('Money out — ' + monthName + (mtd ? ' (to date)' : ''), mo.outTotalCents, 'neg', [pendNote, mo.loanRepaymentCents ? '+ loan repayment/deposit ' + fmtMoney(mo.loanRepaymentCents) + ' (cash out, not in profit)' : ''].filter(Boolean).join(' · ')) +
     cf6Tile('Profit — ' + monthName + (mtd ? ' (month to date)' : ''), mo.profitCents, mo.profitCents >= 0 ? 'pos' : 'neg', (mo.bookedCents ? Math.round((mo.profitCents / mo.bookedCents) * 100) + '% of booked revenue · ' : '') + 'cash net ' + fmtMoney(mo.cashProfitCents != null ? mo.cashProfitCents : mo.profitCents) + (mtd ? ' · expenses through ' + esc(mo.throughDate || 'today') + ', more coming' : '')) +
     (bb ? '<div class="cf6-tile gold"><div class="cf6-lab">Bank — ' + esc(bb.name || 'Bank') + ' ••' + esc(bb.mask || '') + '</div><div class="cf6-val">' + fmtMoney(Number.isFinite(bb.availableCents) ? bb.availableCents : bb.currentCents) + '</div><div class="cf6-sub">Posted ' + fmtMoney(bb.currentCents) + (bbWhen ? ' · ' + esc(bbWhen) : '') + '</div></div>' : cf6Tile('Bank', 0, 'gold', 'Not connected'));
   const outSorted = [...(mo.outGroups || [])].sort((a, b) => b.amountCents - a.amountCents);
@@ -4858,13 +4875,45 @@ async function viewCashflow(main) {
   const cf6Legend = outSorted.map((g, i) => '<div class="cf6-lrow"><span class="cf6-dot" style="background:' + CF6_PALETTE[i % CF6_PALETTE.length] + '"></span><span>' + esc(g.category) + (g.fixed ? ' · fixed' : '') + '</span><span class="cf6-amt">' + fmtMoney(g.amountCents) + '</span><span class="cf6-pct">' + (mo.outTotalCents ? Math.round((g.amountCents / mo.outTotalCents) * 100) + '%' : '') + '</span></div>').join('');
   const cf6WeekRows = weekly.map((w) => '<tr><td>' + esc(String(w.weekStart).slice(5)) + '</td><td class="n" style="color:#4ade80">' + fmtMoney(w.inCents) + '</td><td class="n" style="color:#f87171">' + fmtMoney(w.outCents) + '</td><td class="n" style="color:' + (w.inCents - w.outCents >= 0 ? '#4ade80' : '#f87171') + '">' + fmtMoney(w.inCents - w.outCents) + '</td></tr>').join('');
   const cf6ExpTiles = outSorted.map((g) => cf6Tile(g.category + (g.fixed ? ' · fixed' : ''), g.amountCents, 'neg', cf6Share(g.amountCents, mo.outTotalCents))).join('') +
-    (mo.loanRepaymentCents ? cf6Tile('Loan repayment', mo.loanRepaymentCents, 'neg', 'principal — cash out, not in profit') : '');
+    (mo.loanRepaymentCents ? cf6Tile('Loan repayment + truck deposit', mo.loanRepaymentCents, 'neg', (mo.depositCents ? 'incl. truck deposit ' + fmtMoney(mo.depositCents) + ' · ' : '') + 'cash out, not in profit') : '');
   const cf6IncTiles = [...(mo.inGroups || [])].sort((a, b) => b.amountCents - a.amountCents).map((g) => cf6Tile(g.category, g.amountCents, 'pos')).join('');
   const cf6TruckRows = truckMonthStats.map((t) => '<tr><td><strong>' + esc(t.unitNumber) + '</strong></td><td class="n">' + (t.loadsInMonth != null ? t.loadsInMonth : (t.trips ? t.trips.length : 0)) + '</td><td class="n">' + fmtMoney(t.revenueCents) + '</td><td class="n">' + fmtMoney(t.fuelCents) + '</td><td class="n">' + fmtMoney(t.driverPayCents) + '</td><td class="n">' + fmtMoney(t.maintCents) + '</td><td class="n">' + fmtMoney(t.otherCents) + '</td><td class="n" style="color:' + (t.profitCents >= 0 ? '#4ade80' : '#f87171') + ';font-weight:800">' + fmtMoney(t.profitCents) + '</td><td class="n">' + (t.revenueCents ? Math.round((t.profitCents / t.revenueCents) * 100) + '%' : '—') + '</td></tr>').join('');
+  // Trucks rows are a CONTRIBUTION, not company profit: they subtract
+  // only Relay fuel, mileage pay and receipt maint/other on the loads.
+  // Untagged bank costs (maint/repairs/tolls/other — Dec 2026: every
+  // bank entry was untagged), insurance, office and fixed
+  // truck/trailer/dispatch sit in an explicit Unallocated bucket so
+  // Trucks reconciles to company profit with NO invented allocation
+  // to a truck (owner has not chosen an allocation rule).
+  const cf6TruckRecon = (() => {
+    const sum = (k) => truckMonthStats.reduce((a, t) => a + (t[k] || 0), 0);
+    const cat = {};
+    (mo.outGroups || []).forEach((g) => { cat[g.category] = (cat[g.category] || 0) + g.amountCents; });
+    const combined = sum('profitCents');
+    const unallocated = combined - (mo.profitCents || 0);
+    const maintGross = (cat['Maintenance'] || 0) + (cat['Repairs'] || 0);
+    const otherGross = (cat['Other'] || 0) + (cat['Tolls'] || 0) + (cat['Parking'] || 0) + (cat['Office expenses'] || 0) + (cat['Insurance'] || 0);
+    const lines = [
+      ['Fuel basis difference (Pilot weekly bank − Relay in truck rows)', (cat['Fuel (Pilot weekly)'] || 0) - sum('fuelCents')],
+      ['Driver pay basis difference (bank pay − mileage pay in truck rows)', (cat['Driver pay'] || 0) - sum('driverPayCents')],
+      ['Unallocated maintenance/repairs (bank ' + fmtMoney(maintGross) + ' − receipt maint. already in truck rows ' + fmtMoney(sum('maintCents')) + ')', maintGross - sum('maintCents')],
+      ['Unallocated tolls/other/parking/office/insurance (bank ' + fmtMoney(otherGross) + ' − receipt other already in truck rows ' + fmtMoney(sum('otherCents')) + ')', otherGross - sum('otherCents')],
+      ['Fixed truck/trailer payments + dispatch (not allocated to a truck)', (cat['Truck payment'] || 0) + (cat['Trailer rental'] || 0) + (cat['Dispatch pay'] || 0)],
+    ];
+    const residual = unallocated - lines.reduce((a, l) => a + l[1], 0);
+    if (residual) lines.push(['Other company categories not in truck rows', residual]);
+    const row = (label, cents, bold) => '<div class="cf-row"><div class="cf-row-main">' + (bold ? '<strong>' + label + '</strong>' : label) + '</div><span class="cf-amt ' + (cents >= 0 ? 'in' : 'out') + '">' + (cents >= 0 ? '+' : '−') + fmtMoney(Math.abs(cents)) + '</span></div>';
+    return '<div class="cf-truck-recon">' +
+      row('Combined truck contribution', combined, true) +
+      lines.map((l) => row('Less: ' + esc(l[0]), -l[1], false)).join('') +
+      row('Unallocated / company costs total', -unallocated, true) +
+      row('Company profit — ' + esc(monthName), mo.profitCents || 0, true) +
+      '<p class="small muted">* Contribution = revenue − Relay fuel − mileage pay − receipt maintenance/other on the loads. It is not company profit until the unallocated costs above are subtracted. Nothing is allocated to 1301/1302 until an allocation rule is chosen.</p></div>';
+  })();
   const cf6TruckWeekRows = cfTruckWeekRowsHtml(truckWeekStats);
   const allTimeWall = cf6Tile('Booked (rate cons)', d.bookedCents || 0, '', d.unpricedLoadsAllTime ? d.unpricedLoadsAllTime + ' loads unpriced (no rate con)' : '') +
     cf6Tile('Received', d.receivedCents || 0, 'pos', d.otherIncomeCents ? 'incl. broker/other ' + fmtMoney(d.otherIncomeCents) : '') +
-    cf6Tile('Paid out', d.outCents || 0, 'neg', d.loanRepaymentCents ? 'incl. loan repayment ' + fmtMoney(d.loanRepaymentCents) + ' (not in profit)' : '') +
+    cf6Tile('Paid out', d.outCents || 0, 'neg', d.loanRepaymentCents ? 'incl. loan repayment/deposit ' + fmtMoney(d.loanRepaymentCents) + ' (not in profit)' : '') +
     cf6Tile('Net cash', d.netCents || 0, (d.netCents || 0) >= 0 ? 'pos' : 'neg', 'Profit booked+other−out ' + fmtMoney(d.operatingProfitCents != null ? d.operatingProfitCents : (d.bookedCents || 0) + (d.otherIncomeCents || 0) - (d.outCents || 0)));
   const cf6ExpTilesAll = [...(totals.outGroups || [])].sort((a, b) => b.amountCents - a.amountCents).map((g) => cf6Tile(g.category + (g.fixed ? ' · fixed' : ''), g.amountCents, 'neg', cf6Share(g.amountCents, d.outCents || 0))).join('');
   const cf6IncTilesAll = [...(totals.inGroups || [])].sort((a, b) => b.amountCents - a.amountCents).map((g) => cf6Tile(g.category, g.amountCents, 'pos')).join('');
@@ -4880,11 +4929,11 @@ async function viewCashflow(main) {
     '<div class="cf6-sect">Expenses by category — ' + esc(monthName) + '</div><div class="cf6-wall">' + cf6ExpTiles + '</div>' +
     '<div class="cf6-sect">Income by category — ' + esc(monthName) + '</div><div class="cf6-wall">' + cf6IncTiles + '</div>' +
     '<div class="cf6-sect">Trucks — ' + esc(monthName) + '</div>' +
-    '<section class="cf6-panel"><table class="cf6-table"><tr><th>Truck</th><th class="n">Loads</th><th class="n">Revenue</th><th class="n">Fuel (Relay)</th><th class="n">Pay (mi × $0.65)</th><th class="n">Maint.</th><th class="n">Other</th><th class="n">Profit</th><th class="n">Margin</th></tr>' + cf6TruckRows + '</table>' +
+    '<section class="cf6-panel"><table class="cf6-table"><tr><th>Truck</th><th class="n">Loads</th><th class="n">Revenue</th><th class="n">Fuel (Relay)</th><th class="n">Pay (mi × $0.65)</th><th class="n">Maint.</th><th class="n">Other</th><th class="n">Contribution*</th><th class="n">Margin</th></tr>' + cf6TruckRows + '</table>' + cf6TruckRecon +
     '<div class="form-actions"><button class="btn-ghost btn-sm" id="cfDlMonthly">⬇ Download ' + esc(monthName) + ' report (CSV)</button> <button class="btn-ghost btn-sm" id="cfDlTrucks">⬇ Download per-truck ' + esc(monthName) + ' report (CSV)</button></div></section>' +
     '<div class="cf6-sect">Trucks — Weekly</div>' +
     '<div class="cf6-monthbar"><button class="btn-ghost btn-sm" id="cfWeekPrev">‹ Prev week</button><strong id="cfWeekLabel">' + esc(cfWeekLabel) + '</strong><button class="btn-ghost btn-sm" id="cfWeekNext">Next week ›</button></div>' +
-    '<section class="cf6-panel" id="cfWeekPanel"><table class="cf6-table"><tr><th>Truck</th><th class="n">Loads</th><th class="n">Revenue</th><th class="n">Fuel (receipts on loads)</th><th class="n">Pay (mi × $0.65)</th><th class="n">Maint.</th><th class="n">Other</th><th class="n">Profit</th><th class="n">Margin</th></tr><tbody id="cfWeekRows">' + cf6TruckWeekRows + '</tbody></table>' +
+    '<section class="cf6-panel" id="cfWeekPanel"><table class="cf6-table"><tr><th>Truck</th><th class="n">Loads</th><th class="n">Revenue</th><th class="n">Fuel (receipts on loads)</th><th class="n">Pay (mi × $0.65)</th><th class="n">Maint.</th><th class="n">Other</th><th class="n">Contribution*</th><th class="n">Margin</th></tr><tbody id="cfWeekRows">' + cf6TruckWeekRows + '</tbody></table><div id="cfWeekRecon">' + cfWeekReconHtml(d.weekRecon) + '</div>' +
     '<div class="form-actions"><button class="btn-ghost btn-sm" id="cfDlTrucksWeekly">⬇ Download per-truck ' + esc(cfWeekLabel) + ' report (CSV)</button></div></section>' +
     '<section class="card hidden" id="cfOutlookCard"><h3>Import from Outlook</h3>' +
     (outlook.connected
@@ -4899,7 +4948,7 @@ async function viewCashflow(main) {
     '<p class="small muted hidden" id="cfFromOutlookNote"></p>' +
     '<form id="cfEntryForm"><div class="form-grid">' +
     '<label>In / Out <select name="direction"><option value="out">Money out</option><option value="in">Money in</option></select></label>' +
-    '<label>Category <select name="category"><option>Fuel (Pilot weekly)</option><option>Tolls</option><option>Parking</option><option>Maintenance</option><option>Repairs</option><option>Driver pay</option><option>Loan repayment</option><option>Dispatch pay</option><option>Truck payment</option><option>Trailer rental</option><option>Insurance</option><option>Office expenses</option><option>Factoring payment</option><option>Broker payment</option><option>Other</option></select></label>' +
+    '<label>Category <select name="category"><option>Fuel (Pilot weekly)</option><option>Tolls</option><option>Parking</option><option>Maintenance</option><option>Repairs</option><option>Driver pay</option><option>Loan repayment</option><option>Truck deposit</option><option>Dispatch pay</option><option>Truck payment</option><option>Trailer rental</option><option>Insurance</option><option>Office expenses</option><option>Factoring payment</option><option>Broker payment</option><option>Other</option></select></label>' +
     '<label>Amount $ <input name="amount" type="number" min="0" step="0.01" required placeholder="0.00"></label>' +
     '<label>Date <input name="date" type="date" required></label>' +
     '<label>Truck <select name="truckId">' + truckOpts + '</select></label>' +
