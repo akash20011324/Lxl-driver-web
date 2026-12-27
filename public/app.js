@@ -937,120 +937,33 @@ function dispatcherTrackingHtml(data) {
       : '<p class="empty">No alerts yet.</p>');
 }
 
-/* DAT Load Board (owner 2026-12-27): custom in-portal board (the
-   earlier preview version). DAT blocks embedding and the popup
-   window was rejected. Powered by DAT Connexion API once access
-   is approved (email sent Dec 27); until then the server returns
-   clearly-labeled SAMPLE loads. BookNow/call always require an
-   explicit confirmation — never auto-book. */
-const LB_TRUCKS = [
-  { unit: '1301', driver: 'Akash', origin: 'Indianapolis, IN' },
-  { unit: '1302', driver: 'Arsh', origin: 'Philadelphia, PA' },
-];
-let lbState = { truck: '1301', loads: [], sample: true, message: '' };
-function lbSaved() { try { return JSON.parse(localStorage.getItem('lxlLbSaved') || '[]'); } catch (e) { return []; } }
-function lbFiltersFromForm(wrap) {
-  const v = (id) => { const el = wrap.querySelector('#' + id); return el ? el.value.trim() : ''; };
-  return { truck: lbState.truck, origin: v('lbOrigin'), radius: v('lbRadius') || '100',
-    destination: v('lbDest'), date: v('lbDate'), minRpm: v('lbMinRpm'), maxWeight: v('lbMaxWeight') };
-}
-async function lbSearch(wrap) {
-  const f = lbFiltersFromForm(wrap);
-  const box = wrap.querySelector('#lbResults');
-  box.innerHTML = '<p class="muted">Searching reefer loads…</p>';
-  try {
-    const data = await api('/api/loadboard/search?' + new URLSearchParams(f).toString());
-    lbState.loads = data.loads || []; lbState.sample = !!data.sample; lbState.message = data.message || '';
-    lbRenderResults(wrap);
-  } catch (e) { box.innerHTML = '<p class="empty">' + esc(e.message) + '</p>'; }
-}
-function lbRenderResults(wrap) {
-  const box = wrap.querySelector('#lbResults');
-  const banner = lbState.sample
-    ? '<p style="background:#3a2b00;border:1px solid #d4af37;color:#facc15;border-radius:10px;padding:10px 14px">⏳ Waiting for DAT API access — email sent Dec 27, <b>sample loads shown</b> (not real loads, do not book).</p>' : '';
-  if (!lbState.loads.length) { box.innerHTML = banner + '<p class="empty">No reefer loads match. Widen radius or lower min $/mi.</p>'; return; }
-  box.innerHTML = banner +
-    '<div style="overflow-x:auto"><table class="table"><thead><tr><th>Broker</th><th>Credit</th><th>Lane</th><th>Pickup</th><th>Delivery</th><th>Rate</th><th>Miles</th><th>Deadhead</th><th>$/mi*</th><th>Weight</th><th>Temp</th><th></th></tr></thead><tbody>' +
-    lbState.loads.map((l, i) => '<tr>' +
-      '<td>' + esc(l.broker) + (l.sample ? ' <span style="color:#facc15">SAMPLE</span>' : '') + '</td>' +
-      '<td>' + (l.credit == null ? '—' : esc(l.credit)) + '</td>' +
-      '<td>' + esc(l.origin) + ' → ' + esc(l.destination) + '</td>' +
-      '<td>' + esc(l.pickupDate || '') + ' ' + esc(l.pickupTime || '') + '</td>' +
-      '<td>' + esc(l.deliveryTime || '') + '</td>' +
-      '<td><b style="color:#4ade80">' + (l.rate ? '$' + Number(l.rate).toLocaleString() : '—') + '</b></td>' +
-      '<td>' + (l.loadedMiles || '—') + '</td><td>' + (l.deadheadMiles || 0) + '</td>' +
-      '<td><b style="color:#d4af37">' + (l.rpm == null ? '—' : '$' + l.rpm.toFixed(2)) + '</b></td>' +
-      '<td>' + (l.weight ? Number(l.weight).toLocaleString() + ' lb' : '—') + '</td>' +
-      '<td>' + esc(l.temp || '—') + '</td>' +
-      '<td style="white-space:nowrap"><button class="btn btn-blue btn-sm" data-lb-book="' + i + '" type="button">' + (l.bookNow ? 'Book Now' : 'Call broker') + '</button></td></tr>').join('') +
-    '</tbody></table></div><p class="muted">* $/mi after deadhead = rate ÷ (loaded + deadhead miles). Reefer only.</p>';
-  box.querySelectorAll('[data-lb-book]').forEach((b) => b.addEventListener('click', () => lbConfirm(wrap, lbState.loads[Number(b.dataset.lbBook)])));
-}
-function lbConfirm(wrap, l) {
-  if (!l) return;
-  const modal = document.createElement('div');
-  modal.className = 'docs-modal-backdrop';
-  modal.innerHTML = '<div class="docs-modal" style="max-width:520px">' +
-    '<h2 style="color:#d4af37;margin-top:0">' + (l.bookNow ? 'Book Now' : 'Call broker') + ' — confirm first</h2>' +
-    '<p><b>Nothing is booked yet.</b></p>' +
-    '<p>' + esc(l.origin) + ' → ' + esc(l.destination) + '<br>Broker: ' + esc(l.broker) + (l.phone ? ' · ' + esc(l.phone) : '') +
-    '<br>Rate: <b style="color:#4ade80">' + (l.rate ? '$' + Number(l.rate).toLocaleString() : '—') + '</b> · ' + (l.loadedMiles || '—') + ' mi + ' + (l.deadheadMiles || 0) + ' deadhead · <b style="color:#d4af37">' + (l.rpm == null ? '—' : '$' + l.rpm.toFixed(2) + '/mi') + '</b>' +
-    '<br>Pickup: ' + esc(l.pickupDate || '') + ' ' + esc(l.pickupTime || '') + ' · Truck ' + esc(lbState.truck) + '</p>' +
-    (l.sample ? '<p style="color:#facc15">SAMPLE load — DAT API access pending. This cannot be booked.</p>' : '') +
-    '<label style="display:block;margin:12px 0"><input type="checkbox" id="lbChecked"> I checked this load (lane, rate, weight, temp, times)</label>' +
-    '<div class="form-actions"><button class="btn btn-ghost" id="lbCancel" type="button">Cancel</button>' +
-    '<button class="btn btn-blue" id="lbGo" type="button" disabled>' + (l.bookNow ? 'Confirm booking' : 'Confirm — call broker') + '</button></div></div>';
-  document.body.appendChild(modal);
-  const go = modal.querySelector('#lbGo');
-  modal.querySelector('#lbChecked').addEventListener('change', (e) => { go.disabled = !e.target.checked; });
-  modal.querySelector('#lbCancel').addEventListener('click', () => modal.remove());
-  go.addEventListener('click', () => {
-    modal.remove();
-    if (l.sample) { toast('Preview/sample only — nothing booked. Waiting for DAT API access.', 'error'); return; }
-    // TODO(DAT): certified BookNow POST goes here after explicit confirm.
-    toast(l.bookNow ? 'BookNow API not certified yet — call broker ' + (l.phone || '') + ' to book. Nothing auto-booked.' : 'Call broker ' + (l.phone || '') + ' — nothing auto-booked.');
-  });
-}
+/* Load Board (owner 2026-12-27): ACTUAL DAT One embedded in
+   portal iframe — no custom version, no new tab, no modifications.
+   DAT sign-in is blocked/blank inside frame until API access;
+   owner said keep this version exactly. Iframe container lives
+   outside adminMain, created lazily, stays mounted hidden when
+   switching sections so DAT session persists. */
 function viewLoadBoard() {
   const wrap = document.getElementById('datBoardWrap');
   if (!wrap) return;
-  const truck = LB_TRUCKS.find((t) => t.unit === lbState.truck) || LB_TRUCKS[0];
-  const today = new Date().toISOString().slice(0, 10);
-  const saved = lbSaved();
+  if (wrap.dataset.datLoaded) return; // keep DAT loaded/signed in
+  wrap.dataset.datLoaded = '1';
   wrap.innerHTML =
-    '<h1 style="margin:0 0 4px;color:#d4af37;font-size:22px">Load Board <span class="muted" style="font-size:13px">DAT · Reefer only</span></h1>' +
-    '<div style="display:flex;gap:10px;flex-wrap:wrap;margin:12px 0">' +
-    LB_TRUCKS.map((t) => '<button type="button" data-lb-truck="' + t.unit + '" class="btn ' + (t.unit === lbState.truck ? 'btn-blue' : 'btn-ghost') + '">Truck ' + t.unit + ' · ' + t.driver + ' · ' + t.origin + '</button>').join('') + '</div>' +
-    '<form id="lbForm" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;align-items:end">' +
-    '<div class="field"><label>Origin</label><input id="lbOrigin" value="' + esc(truck.origin) + '"></div>' +
-    '<div class="field"><label>Radius (mi)</label><input id="lbRadius" type="number" min="0" value="100"></div>' +
-    '<div class="field"><label>Destination</label><input id="lbDest" placeholder="Anywhere"></div>' +
-    '<div class="field"><label>Pickup date</label><input id="lbDate" type="date" value="' + today + '"></div>' +
-    '<div class="field"><label>Min $/mi</label><input id="lbMinRpm" type="number" step="0.10" min="0" placeholder="Any"></div>' +
-    '<div class="field"><label>Max weight (lb)</label><input id="lbMaxWeight" type="number" min="0" placeholder="Any"></div>' +
-    '<button class="btn btn-blue" type="submit">Search loads</button>' +
-    '<button class="btn btn-ghost" id="lbSave" type="button">Save search</button></form>' +
-    (saved.length ? '<p class="muted" style="margin:10px 0">Saved: ' + saved.map((s, i) => '<button type="button" class="btn btn-ghost btn-sm" data-lb-saved="' + i + '">' + esc(s.name) + '</button>').join(' ') + '</p>' : '') +
-    '<div id="lbResults" style="margin-top:14px"></div>';
-  wrap.querySelectorAll('[data-lb-truck]').forEach((b) => b.addEventListener('click', () => { lbState.truck = b.dataset.lbTruck; viewLoadBoard(); }));
-  wrap.querySelector('#lbForm').addEventListener('submit', (e) => { e.preventDefault(); lbSearch(wrap); });
-  wrap.querySelector('#lbSave').addEventListener('click', () => {
-    const f = lbFiltersFromForm(wrap);
-    const name = 'Truck ' + f.truck + ' · ' + (f.origin || 'Any') + ' → ' + (f.destination || 'Anywhere');
-    const list = lbSaved(); list.push({ name, filters: f });
-    localStorage.setItem('lxlLbSaved', JSON.stringify(list.slice(-10)));
-    toast('Search saved: ' + name); viewLoadBoard();
-  });
-  wrap.querySelectorAll('[data-lb-saved]').forEach((b) => b.addEventListener('click', () => {
-    const s = lbSaved()[Number(b.dataset.lbSaved)]; if (!s) return;
-    lbState.truck = s.filters.truck || lbState.truck; viewLoadBoard();
-    const w2 = document.getElementById('datBoardWrap');
-    const set = (id, val) => { const el = w2.querySelector('#' + id); if (el && val != null) el.value = val; };
-    set('lbOrigin', s.filters.origin); set('lbRadius', s.filters.radius); set('lbDest', s.filters.destination);
-    set('lbDate', s.filters.date); set('lbMinRpm', s.filters.minRpm); set('lbMaxWeight', s.filters.maxWeight);
-    lbSearch(w2);
-  }));
-  lbSearch(wrap);
+    '<h1 style="margin:0 0 4px;color:#d4af37;font-size:22px">Load Board</h1>' +
+    '<p class="muted" style="margin:0 0 10px">Actual DAT One — sign in with your DAT account</p>' +
+    '<div style="display:flex;gap:10px;margin:0 0 10px">' +
+    '<button class="btn btn-ghost btn-sm" id="datReload" type="button">↻ Reload DAT</button>' +
+    '<button class="btn btn-ghost btn-sm" id="datFullscreen" type="button">⛶ Full screen</button></div>' +
+    '<div id="datLoading" class="muted">Loading DAT One...</div>' +
+    '<iframe id="datFrame" src="https://one.dat.com/" title="DAT One Load Board" ' +
+    'style="width:100%;height:calc(100vh - 210px);min-height:560px;border:1px solid #1e3a8a;border-radius:12px;background:#fff" ' +
+    'allow="clipboard-read; clipboard-write; fullscreen"></iframe>' +
+    '<p class="muted">If DAT sign-in stays blank inside the portal (DAT blocking framed sign-in), ' +
+    '<a href="https://one.dat.com/" target="_blank" rel="noopener">open DAT One</a> once, sign in, then come back here.</p>';
+  const frame = wrap.querySelector('#datFrame');
+  frame.addEventListener('load', () => { const l = wrap.querySelector('#datLoading'); if (l) l.remove(); });
+  wrap.querySelector('#datReload').addEventListener('click', () => { frame.src = 'https://one.dat.com/'; });
+  wrap.querySelector('#datFullscreen').addEventListener('click', () => { if (frame.requestFullscreen) frame.requestFullscreen(); });
 }
 
 function renderAdminShell() {
@@ -1545,7 +1458,7 @@ async function renderAdminView(view) {
     return;
   }
   main.hidden = false;
-  if (datWrap) datWrap.hidden = true; // DAT popup window stays open behind portal
+  if (datWrap) datWrap.hidden = true; // DAT iframe stays mounted, session persists
   main.innerHTML = '<p class="muted">Loading…</p>';
   if (view === 'admins' && !(state.user && (state.user.isMainAdmin || state.user.adminKind === 'admin'))) {
     main.innerHTML = '<p class="empty">Only the main admin or an admin can manage admin accounts.</p>';
