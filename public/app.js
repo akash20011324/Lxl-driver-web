@@ -623,16 +623,60 @@ function signOutLocal() {
   dispatchHeartbeatStarted = false;
   clearTimers();
 }
-function showDispatcherPopup(title, body, btnLabel, onOk) {
+/* OS browser notifications for dispatcher idle (owner 2026-12-27):
+   in-portal popups are invisible while another tab/app is in front,
+   so idle 10/20/30 also fire a real OS notification. Clicking it
+   focuses the portal tab. Permission is asked once via a button on
+   the checked-in popup (browsers need a user gesture); the existing
+   top banner keeps asking on later loads until granted. */
+let dispatcherOsNotifs = [];
+function dispatcherOsNotify(title, body, tag) {
+  try {
+    if (!('Notification' in window) || Notification.permission !== 'granted') return;
+    const n = new Notification(title, {
+      body: body || '', tag: tag || 'lxl-dispatcher-idle',
+      icon: 'assets/logo.png', renotify: true, requireInteraction: true,
+    });
+    dispatcherOsNotifs.push(n);
+    n.onclick = () => { try { window.focus(); } catch (e) {} n.close(); };
+  } catch (e) { /* OS notifications are best-effort */ }
+}
+function closeDispatcherOsNotifs() {
+  dispatcherOsNotifs.forEach((n) => { try { n.close(); } catch (e) {} });
+  dispatcherOsNotifs = [];
+}
+function showDispatcherPopup(title, body, btnLabel, onOk, opts) {
   const old = document.getElementById('dispatcherPopup'); if (old) old.remove();
   const modal = document.createElement('div');
   modal.id = 'dispatcherPopup';
   modal.className = 'docs-modal-backdrop';
+  // On the checked-in popup, offer turning on OS idle alerts once.
+  let notifHtml = '';
+  if (opts && opts.askNotifPermission && 'Notification' in window) {
+    if (Notification.permission === 'default') {
+      notifHtml = '<p style="font-size:14px;line-height:1.5;color:#cbd5e1">Turn on browser notifications so idle alerts reach you even when another tab is in front.</p>' +
+        '<button class="btn btn-ghost w100" id="dispatcherNotifOn" type="button" style="margin-bottom:10px">🔔 Turn on idle alerts</button>';
+    } else if (Notification.permission === 'denied') {
+      notifHtml = '<p style="font-size:14px;line-height:1.5;color:#fca5a5">Browser notifications are blocked — click the lock icon in the address bar and set Notifications to Allow, or idle alerts will not reach you on other tabs.</p>';
+    }
+  }
   modal.innerHTML = '<div class="docs-modal" style="max-width:440px;text-align:center;padding:28px">' +
     '<div style="font-size:22px;font-weight:800;color:#d4af37;margin-bottom:10px">' + esc(title) + '</div>' +
-    '<p style="font-size:16px;line-height:1.5">' + esc(body) + '</p>' +
+    '<p style="font-size:16px;line-height:1.5">' + esc(body) + '</p>' + notifHtml +
     '<button class="btn w100" id="dispatcherPopupOk" type="button">' + esc(btnLabel || 'OK') + '</button></div>';
   document.body.appendChild(modal);
+  const notifBtn = document.getElementById('dispatcherNotifOn');
+  if (notifBtn) notifBtn.addEventListener('click', async () => {
+    try { await Notification.requestPermission(); } catch (e) {}
+    if (Notification.permission === 'granted') {
+      notifBtn.textContent = '✅ Idle alerts on';
+      notifBtn.disabled = true;
+      dispatcherOsNotify('LXL Portal', 'Idle alerts are on — you will get a pop-up at 10 and 20 minutes idle, even on another tab.', 'lxl-dispatcher-notif-on');
+      if (typeof removeNotifBanner === 'function') removeNotifBanner();
+    } else {
+      notifBtn.textContent = 'Notifications blocked — allow them via the lock icon in the address bar';
+    }
+  });
   document.getElementById('dispatcherPopupOk').addEventListener('click', () => { modal.remove(); if (onOk) onOk(); });
 }
 async function signOut() {
@@ -782,7 +826,7 @@ function renderSignin(demo) {
       if (isDispatcherUser(data.user)) {
         showDispatcherPopup('✅ Checked in — you\'re at work',
           'Shift 8 AM–6 PM ET. Closing this tab logs you out and checks you out. Portal in front = active. Portal not in front for 30 minutes = auto check-out.',
-          'OK');
+          'OK', null, { askNotifPermission: true });
       }
     } catch (err) { showError(err); btn.disabled = false; }
   });
@@ -858,7 +902,39 @@ function startDispatcherHeartbeat() {
   let warned10 = false, warned20 = false;
   let idleSince = null; // when portal left the front; null while in front
   const inFront = () => document.visibilityState === 'visible' && document.hasFocus();
-  const bump = () => { dispatchLastInteract = Date.now(); if (inFront()) { idleSince = null; warned10 = false; warned20 = false; } };
+  // Scheduled idle alerts: setTimeouts armed when portal leaves the
+  // front (hidden-tab intervals get throttled), interval below is a
+  // backstop. warned flags stop duplicates between the two.
+  let idleTimers = [];
+  const clearIdleTimers = () => { idleTimers.forEach(clearTimeout); idleTimers = []; };
+  const warnIdle = (mins) => {
+    if (mins === 10 && !warned10) {
+      warned10 = true;
+      const body = "The portal has not been in front for 10 minutes. You'll be checked out and logged out at 30 minutes. Bring the portal to the front to stay checked in.";
+      showDispatcherPopup('⚠️ Idle 10 minutes', body, "I'm back");
+      dispatcherOsNotify('⚠️ LXL idle 10 minutes', body, 'lxl-dispatcher-idle-10');
+    } else if (mins === 20 && !warned20) {
+      warned20 = true;
+      const body = "The portal has not been in front for 20 minutes — you'll be checked out and logged out in 10 minutes. Bring the portal to the front to stay checked in.";
+      showDispatcherPopup('⚠️ Idle 20 minutes', body, "I'm back");
+      dispatcherOsNotify('⚠️ LXL idle 20 minutes', body, 'lxl-dispatcher-idle-20');
+    }
+  };
+  const armIdleTimers = () => {
+    clearIdleTimers();
+    if (!idleSince) return;
+    const elapsed = Date.now() - idleSince;
+    [[10, 10 * 60 * 1000], [20, 20 * 60 * 1000]].forEach(([mins, at]) => {
+      if (elapsed < at) idleTimers.push(setTimeout(() => { if (!inFront()) warnIdle(mins); }, at - elapsed));
+    });
+    const logoutAt = 30 * 60 * 1000;
+    if (elapsed < logoutAt) idleTimers.push(setTimeout(() => { if (!inFront()) idleLogout(); }, logoutAt - elapsed));
+  };
+  const resetIdle = () => {
+    idleSince = null; warned10 = false; warned20 = false; dispatchLastInteract = Date.now();
+    clearIdleTimers(); closeDispatcherOsNotifs();
+  };
+  const bump = () => { dispatchLastInteract = Date.now(); if (inFront() && idleSince) resetIdle(); };
   ['mousemove','mousedown','keydown','click','touchstart','scroll'].forEach((ev) => window.addEventListener(ev, bump, { passive: true }));
   const send = (closing) => {
     if (!state.token) return;
@@ -875,11 +951,11 @@ function startDispatcherHeartbeat() {
   const onPresenceChange = () => {
     if (inFront()) {
       // Back in front: not idle. Reset timer + warnings, clear any
-      // idle warning popup, tell server right away.
-      idleSince = null; warned10 = false; warned20 = false; dispatchLastInteract = Date.now();
+      // idle warning popup + OS notifications, tell server right away.
+      resetIdle();
       const p = document.getElementById('dispatcherPopup');
       if (p && /Idle (10|20) minutes/.test(p.textContent)) p.remove();
-    } else if (!idleSince) idleSince = Date.now();
+    } else if (!idleSince) { idleSince = Date.now(); armIdleTimers(); }
     send(false);
   };
   document.addEventListener('visibilitychange', onPresenceChange);
@@ -888,30 +964,23 @@ function startDispatcherHeartbeat() {
   const idleLogout = async () => {
     if (idleLogoutDone) return;
     idleLogoutDone = true;
+    clearIdleTimers();
+    const body = "The portal was not in front for 30 minutes — you have been logged out and checked out. Log in again to check back in.";
+    dispatcherOsNotify('⏰ LXL idle 30 minutes — checked out', body, 'lxl-dispatcher-idle-30');
     try { await api('/api/auth/logout', { method: 'POST', body: JSON.stringify({ reason: 'idle' }) }); } catch (e) {}
     signOutLocal();
-    showDispatcherPopup('⏰ Idle 30 minutes — checked out',
-      "The portal was not in front for 30 minutes — you have been logged out and checked out. Log in again to check back in.",
+    showDispatcherPopup('⏰ Idle 30 minutes — checked out', body,
       'OK — log in again', () => boot());
   };
   send(false);
   setInterval(() => send(false), 60000);
   setInterval(() => {
-    if (inFront()) { idleSince = null; warned10 = false; warned20 = false; dispatchLastInteract = Date.now(); return; }
-    if (!idleSince) idleSince = Date.now();
+    if (inFront()) { if (idleSince) resetIdle(); else dispatchLastInteract = Date.now(); return; }
+    if (!idleSince) { idleSince = Date.now(); armIdleTimers(); }
     const idleMs = Date.now() - idleSince;
     if (idleMs >= 30 * 60 * 1000) idleLogout();
-    else if (idleMs >= 20 * 60 * 1000 && !warned20) {
-      warned20 = true;
-      showDispatcherPopup('⚠️ Idle 20 minutes',
-        "The portal has not been in front for 20 minutes — you'll be checked out and logged out in 10 minutes. Bring the portal to the front to stay checked in.",
-        "I'm back");
-    } else if (idleMs >= 10 * 60 * 1000 && !warned10) {
-      warned10 = true;
-      showDispatcherPopup('⚠️ Idle 10 minutes',
-        "The portal has not been in front for 10 minutes. You'll be checked out and logged out at 30 minutes. Bring the portal to the front to stay checked in.",
-        "I'm back");
-    }
+    else if (idleMs >= 20 * 60 * 1000) warnIdle(20);
+    else if (idleMs >= 10 * 60 * 1000) warnIdle(10);
   }, 15000);
   // Tab/browser close: beacon checkout + server invalidates token after
   // a short grace (refresh heartbeats again and cancels). No popup.
@@ -1073,7 +1142,9 @@ function maybeShowNotifBanner() {
     if (perm === 'denied') {
       bar.innerHTML = '<span>Pop-up notifications are blocked in this browser — click the lock icon in the address bar and set Notifications to Allow.</span>';
     } else {
-      bar.innerHTML = '<span>Get a pop-up on this computer for every driver message, upload and request — even while you are on another tab.</span>' +
+      bar.innerHTML = '<span>' + (isDispatcherUser(state.user)
+        ? 'Turn on pop-ups so idle alerts (10 / 20 / 30 minutes) reach you even while another tab is in front.'
+        : 'Get a pop-up on this computer for every driver message, upload and request — even while you are on another tab.') + '</span>' +
         '<button type="button" class="notif-banner-btn" id="notifBannerOn">Turn on pop-ups</button>';
     }
     const x = document.createElement('button');
