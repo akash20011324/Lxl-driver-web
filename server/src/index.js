@@ -5575,15 +5575,15 @@ async function brokerTrackPayload(token) {
     loadRow = currentLoadForDriver(a.driverId);
   }
   const s = loadRow ? serializeLoad(loadRow) : null;
-  // Phone GPS first; when it is stale (>15 min, app killed in the
-  // background) and the truck's TRC ELD position is fresher, brokers
-  // see the ELD position instead of a frozen pin (owner, 2026-12-17).
-  const phoneLive = false; // fresher-fix-wins below, phone wins within 5s (owner, 2026-12-17)
+  // Phone GPS first; ELD only when the phone fix is dead (>2 min
+  // old) AND the ELD fix is fresher than it — freshest wins, phone
+  // first (owner, 2026-12-17; stale-ELD override fixed 2026-12-27,
+  // same rule as effectiveDriverLoc in the portal).
   const eld = eldTruck && eldTruck.eldLocationAt && eldTruck.eldLat != null && eldTruck.eldLng != null
     ? { lat: eldTruck.eldLat, lng: eldTruck.eldLng, speedMph: eldTruck.eldSpeedMph ?? null, heading: eldTruck.eldHeading ?? null, updatedAt: eldTruck.eldLocationAt, place: eldTruck.eldPlace ?? null, source: 'eld' }
     : null;
   let location = loc ? { lat: loc.lat, lng: loc.lng, speedMph: loc.speedMph, heading: loc.heading, updatedAt: loc.updatedAt, source: 'phone' } : null;
-  if (eld && (!location || Date.parse(eld.updatedAt) > Date.parse(location.updatedAt) + 5000)) location = eld;
+  if (eld && (!location || (Date.now() - Date.parse(location.updatedAt) > 120000 && Date.parse(eld.updatedAt) > Date.parse(location.updatedAt)))) location = eld;
   if (location && !location.place) {
     try { location.place = await reversePlace(location.lat, location.lng); } catch { location.place = null; }
   }

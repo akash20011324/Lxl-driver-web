@@ -1577,6 +1577,26 @@ function buildRcByLoad(rcs, loads) {
   return map;
 }
 
+// Phone GPS is the main location; the truck's TRC ELD position sits
+// behind it (owner, 2026-12-17). ELD shows ONLY when the phone fix is
+// dead (>2 min old) AND the ELD fix is fresher than the phone fix —
+// freshest wins, phone first. A stale ELD must never override a
+// fresher phone fix (2026-12-27: TRC pull paused, ELD frozen Dec 23
+// in Sioux City, Arsh's parked phone pinged slower than 2 min in
+// Philadelphia, and Tracking showed the 4-day-old ELD pin while the
+// Dashboard — raw phone — showed Philadelphia). Dashboard and
+// Tracking both run locations through this so they always agree.
+function effectiveDriverLoc(l) {
+  if (!l) return l;
+  const eld = l.eld && l.eld.lat != null && l.eld.lng != null && l.eld.updatedAt ? l.eld : null;
+  if (!eld) return { ...l, source: 'phone' };
+  const phoneAt = Date.parse(l.updatedAt || 0) || 0;
+  const eldAt = Date.parse(eld.updatedAt) || 0;
+  if (Date.now() - phoneAt > 120000 && eldAt > phoneAt)
+    return { ...l, lat: eld.lat, lng: eld.lng, speedMph: (Date.now() - eldAt > 900000 ? 0 : eld.speedMph), heading: eld.heading ?? null, updatedAt: eld.updatedAt, eldPlace: eld.place || null, source: 'eld' };
+  return { ...l, source: 'phone' };
+}
+
 async function viewDashboard(main) {
   // Google Maps has no .remove(); dropping the reference is enough — the
   // old container is discarded with innerHTML on every view switch.
@@ -1607,7 +1627,7 @@ async function viewDashboard(main) {
   loadList.forEach(l => { if (l.status === 'active' && l.driverId != null) activeLoadByDriver[l.driverId] = l; });
   const rcByLoad = buildRcByLoad(rcs, loadList);
   const locByDriver = {};
-  (Array.isArray(locs) ? locs : []).forEach(l => { locByDriver[l.driverId] = l; });
+  (Array.isArray(locs) ? locs : []).map(effectiveDriverLoc).forEach(l => { locByDriver[l.driverId] = l; });
   const LIVE_MS = 15 * 60 * 1000;
   const locFresh = (loc) => !!(loc && loc.updatedAt && (Date.now() - Date.parse(loc.updatedAt) < LIVE_MS));
   const isLive = (d) => d.active !== false && locFresh(locByDriver[d.id] || d.location);
@@ -1774,8 +1794,8 @@ async function viewDashboard(main) {
       loadList2.forEach(l => { if (l.status === 'active' && l.driverId != null) activeLoadByDriver2[l.driverId] = l; });
       const rcByLoad2 = buildRcByLoad(rcs2, loadList2);
       const locByDriver2 = {};
-      (Array.isArray(locs2) ? locs2 : []).forEach(l => { locByDriver2[l.driverId] = l; });
-      const locList = Array.isArray(locs2) ? locs2 : [];
+      (Array.isArray(locs2) ? locs2 : []).map(effectiveDriverLoc).forEach(l => { locByDriver2[l.driverId] = l; });
+      const locList = (Array.isArray(locs2) ? locs2 : []).map(effectiveDriverLoc);
       const statsEl = document.querySelector('.dash-stats');
       if (statsEl) {
         statsEl.innerHTML =
@@ -1807,7 +1827,7 @@ async function viewDashboard(main) {
       drawMarkers(locList);
     } catch (e) { /* keep the last good dashboard on refresh errors */ }
   };
-  renderFleet(Array.isArray(locs) ? locs : []);
+  renderFleet((Array.isArray(locs) ? locs : []).map(effectiveDriverLoc));
   await refreshDashboard();
   // The whole dashboard refreshes itself every 10 seconds — stats, driver
   // cards, fleet list and map markers — so changes pop up on their own.
@@ -5181,21 +5201,11 @@ async function viewLocations(main) {
     return stale ? base + ' (last known)' : base;
   };
   const isLive = (l) => !!(l && l.updatedAt && (Date.now() - Date.parse(l.updatedAt) < LIVE_MS));
-  // Phone GPS is the main location; the truck's TRC ELD position sits
-  // behind it and pops up only when the phone fix is lost/stale
-  // (owner, 2026-12-17). ELD rows are labelled so they are never
-  // mistaken for live phone GPS.
-  // Whichever fix is fresher shows, phone wins within 5s: phone lost ->
-  // ELD pops up in ~5s; phone back -> flips back to phone right away.
-  // Phone is main priority, ELD is backup only (owner, 2026-12-17).
-  const effectiveLoc = (l) => {
-    const eld = l.eld && l.eld.lat != null && l.eld.lng != null ? l.eld : null;
-    if (!eld) return { ...l, source: 'phone' };
-    const phoneAge = Date.now() - Date.parse(l.updatedAt || 0);
-    if (phoneAge > 120000 || Date.parse(eld.updatedAt) > Date.parse(l.updatedAt || 0) + 5000)
-      return { ...l, lat: eld.lat, lng: eld.lng, speedMph: (Date.now() - Date.parse(eld.updatedAt) > 900000 ? 0 : eld.speedMph), heading: eld.heading ?? null, updatedAt: eld.updatedAt, eldPlace: eld.place || null, source: 'eld' };
-    return { ...l, source: 'phone' };
-  };
+  // Same phone-first / freshest-wins rule as the Dashboard
+  // (effectiveDriverLoc): ELD only when the phone fix is >2 min old
+  // AND the ELD fix is fresher than it. ELD rows stay labelled so
+  // they are never mistaken for live phone GPS.
+  const effectiveLoc = effectiveDriverLoc;
   const fmtMiles = (v) => Number(v).toLocaleString('en-US');
   // Clicking a driver card selects that driver: the card lights up gold,
   // his pin grows a gold ring, the map centers on him (traffic stays on)
