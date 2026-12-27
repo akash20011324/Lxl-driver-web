@@ -4181,7 +4181,7 @@ async function viewMaintenance(main) {
       (it.lastDoneHrs !== null && it.lastDoneHrs !== undefined ? ' · Last done at ' + fmtHrs(it.lastDoneHrs) + ' hrs' + (it.lastDoneAt ? ' · ' + esc(String(it.lastDoneAt).slice(0, 10)) : '') : ' · Last done not recorded') +
       (it.usedHrs !== null && it.usedHrs !== undefined ? ' · Run since: ' + fmtHrs(it.usedHrs) + ' hrs' : '') + '</div>' +
       itemActions(it) +
-      doneForm(it, 'Saving restarts the counter from the trailer\'s current reefer hours (' + fmtHrs(tr.reeferHours) + ') and adds the cost to Cash Flow.') +
+      doneForm(it, 'Saving restarts the counter from the trailer\'s current reefer total hours (' + fmtHrs(tr.reeferHours) + ') and adds the cost to Cash Flow.') +
       lastForm(it, 'hrs') +
       '</div>';
   };
@@ -4203,15 +4203,15 @@ async function viewMaintenance(main) {
     const autoSynced = hrsSource && hrsSource !== 'Manual entry';
     const hrsNote = hrsUpdatedAt
       ? (autoSynced
-        ? 'Engine hours auto-updated from ' + esc(hrsSource) + ' · last update ' + esc(fmtWhen(hrsUpdatedAt))
-          + (tr.reeferTotalHours !== null && tr.reeferTotalHours !== undefined ? ' · Total ' + fmtHrs(tr.reeferTotalHours) + ' hrs' : '')
+        ? 'Total hours auto-updated from ' + esc(hrsSource) + ' · last update ' + esc(fmtWhen(hrsUpdatedAt))
+          + (tr.reeferEngineHours !== null && tr.reeferEngineHours !== undefined ? ' · Engine ' + fmtHrs(tr.reeferEngineHours) + ' hrs' : '')
           + '. Update hours below overrides manually.'
         : 'Hours entered manually · last update ' + esc(fmtWhen(hrsUpdatedAt)) + '.')
       : 'Reefer hours not entered yet — tap Update hours and type in the reefer\'s hour meter.';
     return '<section class="maint-panel">' +
     '<div class="maint-panel-head"><div><span class="maint-unit">' + esc(tr.unitNumber) + '</span> ' +
     '<span class="muted">' + esc(tr.desc || '') + '</span></div>' +
-    '<div class="maint-odo">' + fmtHrs(tr.reeferHours) + ' <span>engine hrs · reefer</span></div></div>' +
+    '<div class="maint-odo">' + fmtHrs(tr.reeferHours) + ' <span>total hrs · reefer</span></div></div>' +
     '<div style="display:flex;gap:8px;align-items:center;margin:2px 0 10px;flex-wrap:wrap">' +
     '<button class="btn-ghost btn-sm" data-hours-open="' + tr.id + '">Update hours</button>' +
     '<span class="small muted">' + hrsNote + '</span></div>' +

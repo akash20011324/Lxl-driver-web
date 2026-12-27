@@ -3109,6 +3109,7 @@ function ensureTrailerMaintSchema() {
     if (tCols.length && !tCols.some((c) => c.name === 'reeferHours')) db.exec('ALTER TABLE trailers ADD COLUMN reeferHours REAL');
     if (tCols.length && !tCols.some((c) => c.name === 'reeferHoursAt')) db.exec('ALTER TABLE trailers ADD COLUMN reeferHoursAt TEXT');
     if (tCols.length && !tCols.some((c) => c.name === 'reeferTotalHours')) db.exec('ALTER TABLE trailers ADD COLUMN reeferTotalHours REAL');
+    if (tCols.length && !tCols.some((c) => c.name === 'reeferEngineHours')) db.exec('ALTER TABLE trailers ADD COLUMN reeferEngineHours REAL');
     if (tCols.length && !tCols.some((c) => c.name === 'reeferHoursSource')) db.exec('ALTER TABLE trailers ADD COLUMN reeferHoursSource TEXT');
     if (tCols.length && !tCols.some((c) => c.name === 'reeferHoursUpdatedAt')) db.exec('ALTER TABLE trailers ADD COLUMN reeferHoursUpdatedAt TEXT');
     if (tCols.length && !tCols.some((c) => c.name === 'reeferSerial')) db.exec('ALTER TABLE trailers ADD COLUMN reeferSerial TEXT');
@@ -3137,8 +3138,34 @@ function serializeMaintItem(item, truck) {
 
 const MAINT_DUE_SOON_HRS = 50;
 
+// Primary reefer counter (owner, 2026-12-27): TOTAL hours — trailer
+// 531 reads 6,121 total vs 5,976 engine, and "It's 6121". The sync
+// writes total into reeferHours; reeferTotalHours mirrors it and
+// reeferEngineHours keeps engine as secondary detail. Rows written by
+// the first sync version (reeferHours = engine, reeferTotalHours =
+// total) still read correctly here until the next sync rewrites them.
+// A manual entry is the dispatcher's typed total and wins as-is.
+function reeferPrimaryHours(trailer) {
+  if (!trailer) return null;
+  const primary = trailer.reeferHours !== null && trailer.reeferHours !== undefined ? Number(trailer.reeferHours) : null;
+  if (trailer.reeferHoursSource === 'Manual entry') return primary;
+  if (trailer.reeferTotalHours !== null && trailer.reeferTotalHours !== undefined) return Number(trailer.reeferTotalHours);
+  return primary;
+}
+function reeferEngineHoursOf(trailer) {
+  if (!trailer) return null;
+  if (trailer.reeferEngineHours !== null && trailer.reeferEngineHours !== undefined) return Number(trailer.reeferEngineHours);
+  // First-sync layout: engine sat in reeferHours under a higher total.
+  if (trailer.reeferHoursSource !== 'Manual entry' &&
+      trailer.reeferHours !== null && trailer.reeferHours !== undefined &&
+      trailer.reeferTotalHours !== null && trailer.reeferTotalHours !== undefined &&
+      Number(trailer.reeferHours) < Number(trailer.reeferTotalHours))
+    return Number(trailer.reeferHours);
+  return null;
+}
+
 function maintComputedHrs(item, trailer) {
-  const currentHrs = trailer && trailer.reeferHours !== null && trailer.reeferHours !== undefined ? Number(trailer.reeferHours) : null;
+  const currentHrs = reeferPrimaryHours(trailer);
   if (item.lastDoneHrs === null || item.lastDoneHrs === undefined || currentHrs === null || !item.intervalHrs)
     return { currentHrs, usedHrs: null, remainingHrs: null, status: 'unset', pct: 0 };
   const usedHrs = Math.max(0, currentHrs - Number(item.lastDoneHrs));
@@ -3230,7 +3257,7 @@ admin.get('/maintenance', (_req, res) => {
     trailers: trailers.map((tr) => ({
       id: tr.id, unitNumber: tr.unitNumber,
       desc: [tr.year, tr.kind, tr.make, tr.model].filter(Boolean).join(' ') || null,
-      reeferHours: tr.reeferHours ?? null, reeferHoursAt: tr.reeferHoursAt ?? null, reeferTotalHours: tr.reeferTotalHours ?? null, reeferHoursSource: tr.reeferHoursSource ?? null, reeferHoursUpdatedAt: tr.reeferHoursUpdatedAt ?? tr.reeferHoursAt ?? null, reeferSerial: tr.reeferSerial ?? null,
+      reeferHours: reeferPrimaryHours(tr), reeferHoursAt: tr.reeferHoursAt ?? null, reeferTotalHours: tr.reeferTotalHours ?? null, reeferEngineHours: reeferEngineHoursOf(tr), reeferHoursSource: tr.reeferHoursSource ?? null, reeferHoursUpdatedAt: tr.reeferHoursUpdatedAt ?? tr.reeferHoursAt ?? null, reeferSerial: tr.reeferSerial ?? null,
       items: db.prepare('SELECT * FROM maintenance_items WHERE trailerId = ? ORDER BY intervalHrs').all(tr.id)
         .map((it) => serializeTrailerMaintItem(it, tr)),
     })),
@@ -3325,7 +3352,7 @@ admin.post('/maintenance/items/:id/done', upload.single('file'), (req, res) => {
     const costCentsT = Number.isFinite(costDollarsT) && costDollarsT > 0 ? Math.round(costDollarsT * 100) : null;
     const doneHrsBody = Number(req.body && req.body.doneHrs);
     const doneHrs = Number.isFinite(doneHrsBody) && doneHrsBody > 0 ? doneHrsBody
-      : (trailer && trailer.reeferHours !== null && trailer.reeferHours !== undefined ? Number(trailer.reeferHours) : null);
+      : reeferPrimaryHours(trailer);
     const todayStrT = new Date().toISOString().slice(0, 10);
     const fileIdT = req.file ? insertFileRow(req.file, 'maintenance_invoice', null, req.user.id) : null;
     db.prepare('INSERT INTO maintenance_log (itemId, trailerId, itemName, doneAt, doneHrs, costCents, shop, note, fileId, createdAt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
@@ -3395,10 +3422,10 @@ admin.post('/maintenance/trailers/:id/hours', (req, res) => {
   const hrs = Number(req.body && req.body.hours);
   if (!Number.isFinite(hrs) || hrs < 0) return err(res, 400, 'Enter the reefer hours as a number');
   const ts = now();
-  db.prepare('UPDATE trailers SET reeferHours = ?, reeferHoursAt = ?, reeferHoursUpdatedAt = ?, reeferHoursSource = ? WHERE id = ?').run(hrs, ts, ts, 'Manual entry', trailer.id);
+  db.prepare('UPDATE trailers SET reeferHours = ?, reeferTotalHours = ?, reeferHoursAt = ?, reeferHoursUpdatedAt = ?, reeferHoursSource = ? WHERE id = ?').run(hrs, hrs, ts, ts, 'Manual entry', trailer.id);
   try { checkTrailerMaintAlerts(trailer.id); } catch (e) { console.error('trailer maintenance alerts failed', e); }
   const fresh = db.prepare('SELECT * FROM trailers WHERE id = ?').get(trailer.id);
-  res.json({ ok: true, reeferHours: fresh.reeferHours, reeferHoursAt: fresh.reeferHoursAt, reeferTotalHours: fresh.reeferTotalHours ?? null, reeferHoursSource: fresh.reeferHoursSource ?? null, reeferHoursUpdatedAt: fresh.reeferHoursUpdatedAt ?? fresh.reeferHoursAt ?? null });
+  res.json({ ok: true, reeferHours: fresh.reeferHours, reeferHoursAt: fresh.reeferHoursAt, reeferTotalHours: fresh.reeferTotalHours ?? null, reeferEngineHours: reeferEngineHoursOf(fresh), reeferHoursSource: fresh.reeferHoursSource ?? null, reeferHoursUpdatedAt: fresh.reeferHoursUpdatedAt ?? fresh.reeferHoursAt ?? null });
 });
 
 // --- Cash Flow ---
@@ -7066,36 +7093,56 @@ app.post('/api/factoring-sync', otrSyncGuard, (req, res) => {
 // login and posts the hour-meter reading here, same narrow pattern as
 // the OTR factoring sync: shared secret in "x-otr-sync-secret"
 // (otrSyncGuard above; 503 until OTR_SYNC_SECRET is configured).
-// Engine hours are the service counter (reeferHours); total hours are
-// stored alongside for reference. Guards: hours never go backwards,
-// and a jump over 500 hrs between syncs is rejected as a misread
-// (first sync for a trailer accepts any sane value, so the verified
-// TracKing reading seeds the counter). Manual "Update hours" in
-// Maintenance still overrides and is labelled "Manual entry".
+// TOTAL hours are the service counter (owner, 2026-12-27: trailer 531
+// is 6,121 total, not 5,976 engine — "It's 6121"): reeferHours (the
+// Maintenance primary + countdown) takes totalHours when provided,
+// reeferTotalHours mirrors it, and engine hours are stored in
+// reeferEngineHours as secondary detail. Guards apply to BOTH
+// counters: never backwards, and a jump over 500 hrs between syncs is
+// rejected as a misread (first sync for a trailer accepts any sane
+// value, so the verified TracKing reading seeds the counter). Rows
+// from the first sync version (reeferHours = engine under a higher
+// reeferTotalHours) are recognised so the switch itself is not read
+// as a jump/backwards move. Manual "Update hours" in Maintenance
+// still overrides and is labelled "Manual entry".
 // REEFER_SYNC_GUARD_START
-function validateReeferHoursSync(storedEngine, storedTotal, engineHours, totalHours) {
+function validateReeferHoursSync(storedPrimary, storedEngine, storedTotal, engineHours, totalHours) {
   if (!Number.isFinite(engineHours) || engineHours < 0 || engineHours > 1000000)
     return { ok: false, error: 'invalid engineHours' };
-  if (totalHours !== null && totalHours !== undefined) {
+  const hasTotal = totalHours !== null && totalHours !== undefined;
+  if (hasTotal) {
     if (!Number.isFinite(totalHours) || totalHours < 0 || totalHours > 1000000)
       return { ok: false, error: 'invalid totalHours' };
     if (totalHours < engineHours)
       return { ok: false, error: 'totalHours below engineHours' };
   }
-  if (storedEngine !== null && storedEngine !== undefined) {
-    if (engineHours < Number(storedEngine))
+  const num = (v) => (v === null || v === undefined ? null : Number(v));
+  const sPrimary = num(storedPrimary);
+  const sTotal = num(storedTotal);
+  let sEngine = num(storedEngine);
+  if (sEngine === null && sPrimary !== null && sTotal !== null && sPrimary < sTotal)
+    sEngine = sPrimary; // first-sync layout: engine sat in reeferHours
+  // Stored total basis: the mirrored total, else the primary counter
+  // (a manual entry is a typed total).
+  const sTotalBasis = sTotal !== null ? sTotal : sPrimary;
+  if (sEngine !== null) {
+    if (engineHours < sEngine)
       return { ok: false, error: 'engineHours went backwards' };
-    if (engineHours - Number(storedEngine) > 500)
+    if (engineHours - sEngine > 500)
       return { ok: false, error: 'engineHours jump over 500 hrs' };
   }
-  if (totalHours !== null && totalHours !== undefined &&
-      storedTotal !== null && storedTotal !== undefined) {
-    if (totalHours < Number(storedTotal))
+  if (hasTotal && sTotalBasis !== null) {
+    if (totalHours < sTotalBasis)
       return { ok: false, error: 'totalHours went backwards' };
-    if (totalHours - Number(storedTotal) > 500)
+    if (totalHours - sTotalBasis > 500)
       return { ok: false, error: 'totalHours jump over 500 hrs' };
   }
-  return { ok: true };
+  // Primary counter: total when provided; without a total reading the
+  // stored total stands (engine-only sync must not drop the counter
+  // from total down to engine), else engine seeds a fresh trailer.
+  const primaryHours = hasTotal ? totalHours
+    : (sTotalBasis !== null ? sTotalBasis : engineHours);
+  return { ok: true, primaryHours };
 }
 // REEFER_SYNC_GUARD_END
 
@@ -7117,7 +7164,7 @@ app.post('/api/reefer-hours-sync', otrSyncGuard, (req, res) => {
     const engineHours = Number(u.engineHours);
     const totalHours = u.totalHours === undefined || u.totalHours === null || u.totalHours === ''
       ? null : Number(u.totalHours);
-    const verdict = validateReeferHoursSync(trailer.reeferHours, trailer.reeferTotalHours, engineHours, totalHours);
+    const verdict = validateReeferHoursSync(trailer.reeferHours, trailer.reeferEngineHours, trailer.reeferTotalHours, engineHours, totalHours);
     if (!verdict.ok) return { unitNumber: unit, ok: false, error: verdict.error };
     let observedAt = null;
     if (u.observedAt) {
@@ -7132,14 +7179,14 @@ app.post('/api/reefer-hours-sync', otrSyncGuard, (req, res) => {
     const serial = u.serial === undefined || u.serial === null || String(u.serial).trim() === ''
       ? (trailer.reeferSerial ?? null) : String(u.serial).trim().slice(0, 40);
     const updatedAt = observedAt || now();
-    db.prepare(`UPDATE trailers SET reeferHours = ?, reeferTotalHours = ?,
+    const storedTotal = totalHours === null ? (trailer.reeferTotalHours ?? null) : totalHours;
+    db.prepare(`UPDATE trailers SET reeferHours = ?, reeferTotalHours = ?, reeferEngineHours = ?,
       reeferHoursAt = ?, reeferHoursUpdatedAt = ?, reeferHoursSource = ?, reeferSerial = ?
-      WHERE id = ?`).run(engineHours,
-        totalHours === null ? (trailer.reeferTotalHours ?? null) : totalHours,
+      WHERE id = ?`).run(verdict.primaryHours, storedTotal, engineHours,
         updatedAt, updatedAt, source, serial, trailer.id);
     try { checkTrailerMaintAlerts(trailer.id); } catch (e) { console.error('trailer maintenance alerts failed', e); }
-    return { unitNumber: unit, ok: true, reeferHours: engineHours,
-      reeferTotalHours: totalHours === null ? (trailer.reeferTotalHours ?? null) : totalHours,
+    return { unitNumber: unit, ok: true, reeferHours: verdict.primaryHours,
+      reeferTotalHours: storedTotal, reeferEngineHours: engineHours,
       reeferHoursSource: source, reeferHoursUpdatedAt: updatedAt };
   });
   res.json({ ok: results.every((r) => r.ok), results });
