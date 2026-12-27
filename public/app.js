@@ -937,37 +937,42 @@ function dispatcherTrackingHtml(data) {
       : '<p class="empty">No alerts yet.</p>');
 }
 
-/* DAT Load Board (owner 2026-12-27): actual DAT One embedded inside
-   the portal — no custom version, no new tab, no modifications.
-   The iframe stays mounted (hidden) when switching sections so the
-   DAT login/session persists. Created lazily on first open. */
-let datBoardMounted = false;
+/* DAT Load Board (owner 2026-12-27): actual DAT One, no custom
+   version. DAT blocks framed use (blank even after signing in
+   separately), so Load Board opens DAT in a popup WINDOW — named,
+   so repeat clicks reuse/focus the same window instead of opening
+   new tabs where the browser allows. Portal stays behind it. */
+let datWindow = null;
+function openDatLoadBoard() {
+  if (datWindow && !datWindow.closed) { datWindow.focus(); return datWindow; }
+  const w = Math.min(1500, (window.screen && screen.availWidth) || 1400);
+  const h = Math.min(950, (window.screen && screen.availHeight) || 900);
+  const left = Math.max(0, Math.round((((window.screen && screen.availWidth) || w) - w) / 2));
+  const top = Math.max(0, Math.round((((window.screen && screen.availHeight) || h) - h) / 2));
+  datWindow = window.open('https://one.dat.com/', 'lxlDatLoadBoard',
+    'popup=yes,width=' + w + ',height=' + h + ',left=' + left + ',top=' + top +
+    ',menubar=no,toolbar=no,location=yes,status=no,resizable=yes,scrollbars=yes');
+  if (datWindow) datWindow.focus();
+  return datWindow;
+}
 function viewLoadBoard() {
   const wrap = document.getElementById('datBoardWrap');
   if (!wrap) return;
-  if (!datBoardMounted) {
-    datBoardMounted = true;
-    wrap.innerHTML =
-      '<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px">' +
-      '<h1 style="margin:0;color:#d4af37;font-size:22px">Load Board</h1>' +
-      '<span class="muted">Actual DAT One — sign in with your DAT account</span>' +
-      '<span style="flex:1"></span>' +
-      '<button class="btn btn-ghost btn-sm" id="datReload" type="button">↻ Reload DAT</button>' +
-      '<button class="btn btn-ghost btn-sm" id="datFullscreen" type="button">⛶ Full screen</button></div>' +
-      '<iframe id="datFrame" src="https://one.dat.com/" title="DAT One Load Board" ' +
-      'style="width:100%;height:calc(100dvh - 170px);min-height:520px;border:1px solid #1e3a8a;border-radius:12px;background:#fff" ' +
-      'allow="fullscreen; clipboard-read; clipboard-write" allowfullscreen></iframe>' +
-      '<p class="muted" style="margin-top:8px">If DAT sign-in stays blank inside the portal (DAT blocking framed sign-in), ' +
-      '<a href="https://one.dat.com/" target="_blank" rel="noopener" style="color:#d4af37">open DAT One</a> once, sign in, then come back here.</p>';
-    wrap.querySelector('#datReload').addEventListener('click', () => {
-      const f = document.getElementById('datFrame');
-      if (f) f.src = 'https://one.dat.com/';
-    });
-    wrap.querySelector('#datFullscreen').addEventListener('click', () => {
-      const f = document.getElementById('datFrame');
-      if (f && f.requestFullscreen) f.requestFullscreen().catch(() => {});
-    });
-  }
+  const win = openDatLoadBoard();
+  wrap.innerHTML =
+    '<h1 style="margin:0 0 8px;color:#d4af37;font-size:22px">Load Board</h1>' +
+    '<p class="muted" style="max-width:640px">Actual DAT One — no custom version. DAT blocks embedding inside the portal (blank frame even after sign-in), so DAT opens in its own popup window and the portal stays behind it. Clicking Load Board again brings that same DAT window to the front.</p>' +
+    '<p id="datStatus" style="margin:14px 0">' + (win
+      ? '<span style="color:#4ade80">● DAT Load Board window is open.</span>'
+      : '<span style="color:#facc15">● Popup was blocked by the browser — use the button below.</span>') + '</p>' +
+    '<button class="btn" id="datOpen" type="button">Open DAT Load Board</button>';
+  wrap.querySelector('#datOpen').addEventListener('click', () => {
+    const w2 = openDatLoadBoard();
+    const st = document.getElementById('datStatus');
+    if (st) st.innerHTML = w2
+      ? '<span style="color:#4ade80">● DAT Load Board window is open.</span>'
+      : '<span style="color:#f87171">● Popup blocked — allow popups for this portal in the browser, then click again.</span>';
+  });
 }
 
 function renderAdminShell() {
@@ -1462,7 +1467,7 @@ async function renderAdminView(view) {
     return;
   }
   main.hidden = false;
-  if (datWrap) datWrap.hidden = true; // iframe stays mounted: DAT login persists
+  if (datWrap) datWrap.hidden = true; // DAT popup window stays open behind portal
   main.innerHTML = '<p class="muted">Loading…</p>';
   if (view === 'admins' && !(state.user && (state.user.isMainAdmin || state.user.adminKind === 'admin'))) {
     main.innerHTML = '<p class="empty">Only the main admin or an admin can manage admin accounts.</p>';
