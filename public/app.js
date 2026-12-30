@@ -873,7 +873,6 @@ const ADMIN_VIEWS = [
   ['admins', 'Admins / Dispatchers'],
   ['equipment', 'Trucks & Trailers'],
   ['loads', 'Loads'],
-  ['loadboard', 'Load Board'],
   ['documents', 'Documents'],
   ['payroll', 'Payroll'],
   ['requests', 'Requests'],
@@ -1006,42 +1005,12 @@ function dispatcherTrackingHtml(data) {
       : '<p class="empty">No alerts yet.</p>');
 }
 
-/* Load Board (owner 2026-12-27): ACTUAL DAT One embedded in
-   portal iframe — no custom version, no new tab, no modifications.
-   DAT sign-in is blocked/blank inside frame until API access;
-   owner said keep this version exactly. Iframe container lives
-   outside adminMain, created lazily, stays mounted hidden when
-   switching sections so DAT session persists. */
-function viewLoadBoard() {
-  const wrap = document.getElementById('datBoardWrap');
-  if (!wrap) return;
-  if (wrap.dataset.datLoaded) return; // keep DAT loaded/signed in
-  wrap.dataset.datLoaded = '1';
-  wrap.innerHTML =
-    '<h1 style="margin:0 0 4px;color:#d4af37;font-size:22px">Load Board</h1>' +
-    '<p class="muted" style="margin:0 0 10px">Actual DAT One — sign in with your DAT account</p>' +
-    '<div style="display:flex;gap:10px;margin:0 0 10px">' +
-    '<button class="btn btn-ghost btn-sm" id="datReload" type="button">↻ Reload DAT</button>' +
-    '<button class="btn btn-ghost btn-sm" id="datFullscreen" type="button">⛶ Full screen</button></div>' +
-    '<div id="datLoading" class="muted">Loading DAT One...</div>' +
-    '<iframe id="datFrame" src="https://one.dat.com/" title="DAT One Load Board" ' +
-    'style="width:100%;height:calc(100vh - 210px);min-height:560px;border:1px solid #1e3a8a;border-radius:12px;background:#fff" ' +
-    'allow="clipboard-read; clipboard-write; fullscreen"></iframe>' +
-    '<p class="muted">If DAT sign-in stays blank inside the portal (DAT blocking framed sign-in), ' +
-    '<a href="https://one.dat.com/" target="_blank" rel="noopener">open DAT One</a> once, sign in, then come back here.</p>';
-  const frame = wrap.querySelector('#datFrame');
-  frame.addEventListener('load', () => { const l = wrap.querySelector('#datLoading'); if (l) l.remove(); });
-  wrap.querySelector('#datReload').addEventListener('click', () => { frame.src = 'https://one.dat.com/'; });
-  wrap.querySelector('#datFullscreen').addEventListener('click', () => { if (frame.requestFullscreen) frame.requestFullscreen(); });
-}
-
 function renderAdminShell() {
   const app = document.getElementById('app');
   app.innerHTML = topbar() +
     '<div class="admin-layout">' +
     '<nav class="sidebar" id="adminSidebar"></nav>' +
     '<main class="admin-main" id="adminMain"></main>' +
-    '<section id="datBoardWrap" hidden style="flex:1;min-width:0;padding:14px;box-sizing:border-box"></section>' +
     '</div>';
   renderAdminSidebar();
   loadSidebarOrder();
@@ -1521,15 +1490,7 @@ async function renderAdminView(view) {
   }
   const main = document.getElementById('adminMain');
   if (!main) return;
-  const datWrap = document.getElementById('datBoardWrap');
-  if (view === 'loadboard') {
-    main.hidden = true;
-    if (datWrap) datWrap.hidden = false;
-    viewLoadBoard();
-    return;
-  }
   main.hidden = false;
-  if (datWrap) datWrap.hidden = true; // DAT iframe stays mounted, session persists
   main.innerHTML = '<p class="muted">Loading…</p>';
   if (view === 'admins' && !(state.user && (state.user.isMainAdmin || state.user.adminKind === 'admin'))) {
     main.innerHTML = '<p class="empty">Only the main admin or an admin can manage admin accounts.</p>';
