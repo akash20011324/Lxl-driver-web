@@ -2997,8 +2997,12 @@ admin.post('/trucks/:id/eld-location', async (req, res) => {
     if (isNaN(d)) return err(res, 400, 'recordedAt must be a valid date');
     at = d.toISOString();
   }
-  // Never let an older ELD event overwrite a fresher stored position.
-  if (truck.eldLocationAt && Date.parse(at) < Date.parse(truck.eldLocationAt))
+  // Never let an older ELD event overwrite a fresher stored position —
+  // unless it's the same place, which is a time correction for that fix
+  // (2027-01-01: wrong timezone-converted times got stored, then this
+  // guard blocked every attempt to backdate them to the true event time).
+  if (truck.eldLocationAt && Date.parse(at) < Date.parse(truck.eldLocationAt)
+      && !(placeText && truck.eldPlace && placeText === truck.eldPlace))
     return res.json({ ...serializeTruck(truck), skipped: 'older-than-stored' });
   if (la === null && placeText) {
     const g = await geocodePlace(placeText);
